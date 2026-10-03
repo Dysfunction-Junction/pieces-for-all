@@ -1,0 +1,31 @@
+{
+  "name": "pieces-for-all",
+  "version": "0.1.0",
+  "description": "Local gateway routing PiecesOS memory to user-owned OpenRouter reasoning",
+  "type": "module",
+  "main": "dist/src/server.js",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "start": "tsx src/server.ts",
+    "test": "tsx test/runner.ts",
+    "e2e": "tsx scripts/e2e-check.ts"
+  },
+  "keywords": [
+    "pieces",
+    "openrouter",
+    "context",
+    "llm",
+    "memory"
+  ],
+  "author": "",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.5.0"
+  }
+}

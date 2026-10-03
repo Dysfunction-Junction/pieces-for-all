@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.env
+.env.local
+*.log
+agy-run.log
+ANTIGRAVITY_BRIEF.md

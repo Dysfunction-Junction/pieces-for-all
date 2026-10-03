@@ -1,0 +1,524 @@
+/**
+ * Pieces For All - Local Gateway Server
+ *
+ * Exposes a local HTTP API strictly on 127.0.0.1:
+ * - GET  /health : Reports PiecesOS connectivity and OpenRouter key status (never echoes the key)
+ * - POST /ask    : Gathers memory context from PiecesOS and invokes OpenRouter for grounded answers
+ *
+ * Security & Reliability Features:
+ * - Strict Host & Origin validation (guards against browser DNS-rebinding and cross-origin attacks)
+ * - Optional Gateway Token authentication (GATEWAY_TOKEN env)
+ * - Strict Content-Type enforcement (blocks simple text/plain CORS bypasses)
+ * - Streaming body byte-cap with HTTP 413
+ * - Client disconnect propagation (aborts downstream inference to conserve user credits)
+ * - Safe request lifecycle handling preventing unhandled rejections
+ */
+
+import { createServer, IncomingMessage, ServerResponse, Server } from "node:http";
+import { timingSafeEqual } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
+import { OpenRouterClient, OpenRouterError, DEFAULT_OPENROUTER_MODEL, sanitizeDiagnostics } from "./openrouter.js";
+import { PiecesClient, ContextResult, combineSignals } from "./pieces.js";
+import { loadEnv } from "./env.js";
+
+function safeCompareTokens(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+export const DEFAULT_PORT = 39400;
+export const DEFAULT_HOST = "127.0.0.1";
+export const MAX_BODY_BYTES = 64 * 1024; // 64 KB limit
+export const MAX_QUERY_LENGTH = 4000;
+export const MAX_MODEL_NAME_LENGTH = 128;
+export const MAX_CONCURRENT_INFERENCES = 5;
+
+// Load .env automatically if present
+loadEnv();
+
+export interface ServerConfig {
+  port?: number;
+  host?: string;
+  piecesClient?: PiecesClient;
+  openRouterClient?: OpenRouterClient;
+  gatewayToken?: string;
+}
+
+export interface AskRequestBody {
+  query?: string;
+  model?: string;
+}
+
+function getSafeCorsHeaders(origin: string | undefined): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Gateway-Token",
+    "Vary": "Origin",
+  };
+
+  if (!origin) return headers;
+
+  // Only reflect loopback origins
+  try {
+    const url = new URL(origin);
+    if (
+      url.hostname === "127.0.0.1" ||
+      url.hostname === "localhost" ||
+      url.hostname === "::1" ||
+      url.hostname === "[::1]"
+    ) {
+      headers["Access-Control-Allow-Origin"] = origin;
+    }
+  } catch {
+    // Malformed origin: do not reflect
+  }
+
+  return headers;
+}
+
+export function sendJson(
+  res: ServerResponse,
+  statusCode: number,
+  data: unknown,
+  origin?: string
+): void {
+  if (res.headersSent) return;
+
+  const json = JSON.stringify(data, null, 2);
+  const corsHeaders = getSafeCorsHeaders(origin);
+
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json",
+    ...corsHeaders,
+  });
+  res.end(json);
+}
+
+function isOriginAllowed(origin: string | undefined): boolean {
+  if (!origin) return true; // Direct CLI/curl or non-browser requests have no Origin
+  try {
+    const parsed = new URL(origin);
+    return (
+      parsed.hostname === "127.0.0.1" ||
+      parsed.hostname === "localhost" ||
+      parsed.hostname === "::1" ||
+      parsed.hostname === "[::1]"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isHostAllowed(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return true;
+  const hostWithoutPort = hostHeader.split(":")[0]?.toLowerCase();
+  return (
+    hostWithoutPort === "127.0.0.1" ||
+    hostWithoutPort === "localhost" ||
+    hostWithoutPort === "::1" ||
+    hostHeader.startsWith("[::1]")
+  );
+}
+
+export function buildGroundedPrompt(query: string, context: ContextResult): { systemPrompt: string; userPrompt: string } {
+  if (context.piecesAvailable && context.snippets.length > 0) {
+    const systemPrompt = [
+      "You are a helpful assistant answering the user's question using their personal PiecesOS local memory.",
+      "Ground your response in the provided notes and cite the source note titles or numbers when referencing facts.",
+      "If the notes do not contain enough information to fully answer the question, state that clearly before providing any supplementary knowledge.",
+    ].join(" ");
+
+    const userPrompt = [
+      "=== Context Notes from PiecesOS Memory ===",
+      context.formattedNotes,
+      "=== End Notes ===",
+      "",
+      `Question: ${query}`,
+    ].join("\n");
+
+    return { systemPrompt, userPrompt };
+  }
+
+  // Fallback when no notes matched or PiecesOS was offline / degraded
+  const statusNote = !context.piecesAvailable
+    ? "Note: The user's local PiecesOS instance is currently offline, so no local memory was retrieved."
+    : context.retrievalStatus !== "ok"
+    ? "Note: PiecesOS is running, but some or all memory retrieval queries failed; absence of retrieved notes is not evidence of absence in memory."
+    : "Note: No matching records were found in the user's local PiecesOS memory for this topic.";
+
+  const systemPrompt = [
+    "You are a helpful assistant answering the user's question.",
+    statusNote,
+    "Answer from general knowledge, but clearly state in your response that this answer is not grounded in their saved Pieces memory.",
+  ].join(" ");
+
+  const userPrompt = `Question: ${query}`;
+  return { systemPrompt, userPrompt };
+}
+
+export function createGatewayApp(config: ServerConfig = {}) {
+  const pieces = config.piecesClient ?? new PiecesClient();
+  const openRouter = config.openRouterClient ?? new OpenRouterClient();
+  const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
+  const startTime = Date.now();
+  let activeInferences = 0;
+
+  const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const origin = req.headers.origin;
+    const host = req.headers.host;
+
+    // 1. Host Validation (Loopback enforcement)
+    if (!isHostAllowed(host)) {
+      sendJson(res, 403, { error: "Forbidden: Host must be loopback (127.0.0.1 or localhost)" }, origin);
+      return;
+    }
+
+    // 2. Origin Validation (CORS enforcement)
+    if (!isOriginAllowed(origin)) {
+      sendJson(res, 403, { error: "Forbidden: Cross-origin access denied for untrusted origin" }, origin);
+      return;
+    }
+
+    // 3. Handle CORS preflight
+    if (req.method === "OPTIONS") {
+      const corsHeaders = getSafeCorsHeaders(origin);
+      res.writeHead(204, corsHeaders);
+      res.end();
+      return;
+    }
+
+    // 4. Token Authentication Check (if configured)
+    if (gatewayToken && gatewayToken.trim().length > 0) {
+      const authHeader = req.headers.authorization;
+      const customToken = req.headers["x-gateway-token"];
+      const providedToken = authHeader?.startsWith("Bearer ")
+        ? authHeader.slice(7).trim()
+        : typeof customToken === "string"
+        ? customToken.trim()
+        : null;
+
+      if (!providedToken || !safeCompareTokens(providedToken, gatewayToken.trim())) {
+        sendJson(res, 401, { error: "Unauthorized: Invalid or missing gateway authentication token" }, origin);
+        return;
+      }
+    }
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url ?? "/", `http://${host ?? "127.0.0.1"}`);
+    } catch {
+      sendJson(res, 400, { error: "Malformed request URL" }, origin);
+      return;
+    }
+
+    const pathname = parsedUrl.pathname;
+    const method = req.method;
+
+    // GET /health
+    if (method === "GET" && (pathname === "/health" || pathname === "/")) {
+      const piecesHealth = await pieces.checkHealth();
+      const hasKey = openRouter.hasApiKey();
+      const model = openRouter.getModel();
+      const uptimeSeconds = Math.round((Date.now() - startTime) / 1000);
+
+      const isHealthy = piecesHealth.ok && hasKey;
+      const responseData = {
+        status: isHealthy ? "ok" : "degraded",
+        uptimeSeconds,
+        piecesOs: {
+          status: piecesHealth.status,
+          healthy: piecesHealth.ok,
+          baseUrl: pieces.getBaseUrl(),
+          version: piecesHealth.version,
+          ...(piecesHealth.error ? { error: sanitizeDiagnostics(piecesHealth.error) } : {}),
+        },
+        openRouter: {
+          keyConfigured: hasKey,
+          model,
+        },
+        message: !piecesHealth.ok
+          ? "PiecesOS is offline on " + pieces.getBaseUrl() + ". Start os_server.exe for local memory context."
+          : !hasKey
+          ? "OpenRouter API key is missing. Set OPENROUTER_API_KEY environment variable."
+          : "Pieces For All gateway is fully operational.",
+      };
+
+      sendJson(res, 200, responseData, origin);
+      return;
+    }
+
+    // POST /ask
+    if (method === "POST" && pathname === "/ask") {
+      // Content-Type enforcement (must be application/json)
+      const rawContentType = req.headers["content-type"] ?? "";
+      const mediaType = rawContentType.split(";")[0]?.trim().toLowerCase();
+      if (mediaType !== "application/json") {
+        sendJson(res, 415, { error: "Unsupported Media Type: Content-Type must be application/json" }, origin);
+        return;
+      }
+
+      // Check Content-Length header immediately to reject oversized uploads without waiting
+      const contentLengthHeader = req.headers["content-length"];
+      if (contentLengthHeader) {
+        const contentLength = parseInt(contentLengthHeader, 10);
+        if (!Number.isNaN(contentLength) && contentLength > MAX_BODY_BYTES) {
+          res.setHeader("Connection", "close");
+          sendJson(res, 413, { error: `Payload Too Large: Request body exceeds maximum limit of ${MAX_BODY_BYTES} bytes` }, origin);
+          req.resume();
+          return;
+        }
+      }
+
+      // Stream body with byte limit
+      const chunks: Buffer[] = [];
+      let byteCount = 0;
+      let tooLarge = false;
+
+      const bodyReadError = await new Promise<string | null>((resolve) => {
+        req.on("data", (chunk: Buffer) => {
+          if (tooLarge) {
+            return;
+          }
+          byteCount += chunk.length;
+          if (byteCount > MAX_BODY_BYTES) {
+            tooLarge = true;
+            res.setHeader("Connection", "close");
+            sendJson(res, 413, { error: `Payload Too Large: Request body exceeds maximum limit of ${MAX_BODY_BYTES} bytes` }, origin);
+            req.resume();
+            return;
+          }
+          chunks.push(chunk);
+        });
+
+        req.on("end", () => {
+          resolve(tooLarge ? "too_large" : null);
+        });
+
+        req.on("error", () => {
+          resolve("stream_error");
+        });
+      });
+
+      if (bodyReadError === "too_large") {
+        return;
+      }
+      if (bodyReadError === "stream_error") {
+        if (!res.headersSent) {
+          sendJson(res, 400, { error: "Request body transfer failed" }, origin);
+        }
+        return;
+      }
+
+      // Multibyte-safe UTF-8 decoding
+      const body = Buffer.concat(chunks).toString("utf8");
+
+      // Robust JSON Parsing & Object Shape Validation
+      let rawJson: unknown;
+      try {
+        rawJson = JSON.parse(body);
+      } catch {
+        sendJson(res, 400, { error: "Invalid JSON in request body" }, origin);
+        return;
+      }
+
+      // Reject non-objects (e.g. literal null, numbers, strings, arrays)
+      if (!rawJson || typeof rawJson !== "object" || Array.isArray(rawJson)) {
+        sendJson(res, 400, { error: "Request body must be a JSON object" }, origin);
+        return;
+      }
+
+      const parsedBody = rawJson as Record<string, unknown>;
+
+      // Validate 'query' field
+      const query = parsedBody.query;
+      if (typeof query !== "string" || query.trim().length === 0) {
+        sendJson(res, 400, { error: "Field 'query' is required and must be a non-empty string" }, origin);
+        return;
+      }
+      if (query.length > MAX_QUERY_LENGTH) {
+        sendJson(res, 400, { error: `Field 'query' exceeds maximum length of ${MAX_QUERY_LENGTH} characters` }, origin);
+        return;
+      }
+
+      // Validate optional 'model' field
+      const requestedModel = parsedBody.model;
+      if (requestedModel !== undefined) {
+        if (
+          typeof requestedModel !== "string" ||
+          requestedModel.trim().length === 0 ||
+          requestedModel.length > MAX_MODEL_NAME_LENGTH ||
+          !/^[a-zA-Z0-9_\-\.\/:]+$/.test(requestedModel.trim())
+        ) {
+          sendJson(res, 400, { error: "Field 'model' must be a valid model identifier string" }, origin);
+          return;
+        }
+
+        const allowedModelsRaw = process.env.OPENROUTER_ALLOWED_MODELS;
+        if (allowedModelsRaw && allowedModelsRaw.trim().length > 0) {
+          const allowedList = allowedModelsRaw.split(",").map((s) => s.trim()).filter(Boolean);
+          if (allowedList.length > 0 && !allowedList.includes(requestedModel.trim())) {
+            sendJson(res, 400, { error: `Model '${requestedModel.trim()}' is not in the allowed models list` }, origin);
+            return;
+          }
+        }
+      }
+
+      // Concurrency Gate - only holds an inference slot during active inference
+      if (activeInferences >= MAX_CONCURRENT_INFERENCES) {
+        sendJson(res, 429, { error: "Server busy: Maximum concurrent inferences reached. Please retry shortly." }, origin);
+        return;
+      }
+      activeInferences++;
+
+      // Abort controller linked to client connection premature close
+      const abortController = new AbortController();
+      const onClientClose = () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      };
+      res.on("close", onClientClose);
+
+      try {
+        // Check OpenRouter key presence
+        if (!openRouter.hasApiKey()) {
+          sendJson(res, 503, {
+            error: "OpenRouter API key is not configured. Set OPENROUTER_API_KEY in your environment to enable LLM reasoning.",
+            code: "MISSING_API_KEY",
+          }, origin);
+          return;
+        }
+
+        // Gather context from PiecesOS with client cancellation propagation and 8s overall deadline
+        const ctxSignal = combineSignals([abortController.signal, AbortSignal.timeout(8000)]);
+        const context = await pieces.gatherContext(query.trim(), { signal: ctxSignal });
+
+        // Prepare prompts for OpenRouter
+        const { systemPrompt, userPrompt } = buildGroundedPrompt(query.trim(), context);
+
+        // Invoke OpenRouter with cancellation signal
+        const completion = await openRouter.chat(userPrompt, systemPrompt, {
+          model: requestedModel ? (requestedModel as string).trim() : undefined,
+          signal: abortController.signal,
+        });
+
+        // Determine grounding status: true only if PiecesOS was connected and supplied relevant context with actual content
+        const contextSupplied = context.piecesAvailable && context.snippets.length > 0 && context.snippets.some(s => s.content && s.content.trim().length > 0);
+
+        sendJson(res, 200, {
+          query: query.trim(),
+          answer: completion.content,
+          sources: context.snippets,
+          contextSupplied,
+          grounded: contextSupplied, // Backwards compatible with brief
+          piecesConnected: context.piecesAvailable,
+          retrievalStatus: context.retrievalStatus,
+          model: completion.model,
+          usage: completion.usage,
+        }, origin);
+      } catch (err) {
+        if (err instanceof OpenRouterError) {
+          // Map upstream 401 or generic upstream API_ERROR to 502 Bad Gateway to avoid colliding with local gateway errors
+          const status = (err.status === 401 || err.code === "API_ERROR") ? 502 : err.status;
+          const code = err.status === 401 ? "UPSTREAM_AUTH_FAILED" : err.code;
+          sendJson(res, status, {
+            error: err.message,
+            code,
+            details: err.details,
+          }, origin);
+          return;
+        }
+
+        sendJson(res, 500, {
+          error: "Internal reasoning error while processing query.",
+          details: sanitizeDiagnostics(err instanceof Error ? err.message : String(err)),
+        }, origin);
+      } finally {
+        activeInferences--;
+        res.removeListener("close", onClientClose);
+      }
+      return;
+    }
+
+    // 404 for any other route
+    sendJson(res, 404, { error: "Not Found", availableRoutes: ["GET /health", "POST /ask"] }, origin);
+  };
+
+  return { handleRequest, pieces, openRouter };
+}
+
+export function startGatewayServer(config: ServerConfig = {}): Promise<{ server: Server; port: number; host: string }> {
+  const parsedPort = process.env.PORT ? parseInt(process.env.PORT, 10) : NaN;
+  const port = config.port ?? (!Number.isNaN(parsedPort) ? parsedPort : DEFAULT_PORT);
+  const host = config.host ?? DEFAULT_HOST;
+  const { handleRequest, pieces } = createGatewayApp(config);
+
+  const server = createServer((req, res) => {
+    handleRequest(req, res).catch((err) => {
+      console.error("[gateway] Top-level request handler rejection:", err);
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: "Internal Server Error" });
+      }
+    });
+  });
+
+  // Set timeouts to guard against slow-drip HTTP client denial-of-service
+  server.requestTimeout = 15_000;
+  server.headersTimeout = 10_000;
+
+  const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
+
+  return new Promise((resolve, reject) => {
+    const onStartupError = (err: Error) => reject(err);
+    server.once("error", onStartupError);
+
+    server.listen(port, host, async () => {
+      server.removeListener("error", onStartupError);
+      server.on("error", (err) => {
+        console.error("[pieces-for-all] Server runtime error:", err);
+      });
+
+      const addr = server.address();
+      const actualPort = typeof addr === "object" && addr !== null ? addr.port : port;
+
+      console.log(`[pieces-for-all] Gateway running at http://${host}:${actualPort}`);
+      console.log(`[pieces-for-all] Health: http://${host}:${actualPort}/health`);
+      console.log(`[pieces-for-all] Ask:    POST http://${host}:${actualPort}/ask`);
+
+      if (!gatewayToken) {
+        console.log("[pieces-for-all] Notice: No GATEWAY_TOKEN configured; loopback callers can access /ask without auth.");
+      }
+
+      // Non-blocking readiness poll on startup (up to 3 attempts, 500ms apart)
+      pieces.pollReadiness({ maxAttempts: 3, intervalMs: 500, timeoutPerAttemptMs: 1000 })
+        .then((isReady) => {
+          if (isReady) {
+            pieces.checkHealth(1500).then((health) => {
+              console.log(`[pieces-for-all] PiecesOS detected online at ${pieces.getBaseUrl()} (version: ${health.version ?? "unknown"})`);
+            });
+          } else {
+            console.log(`[pieces-for-all] Notice: PiecesOS not detected at ${pieces.getBaseUrl()}. Gateway will operate in offline/degraded mode.`);
+          }
+        })
+        .catch(() => {});
+
+      resolve({ server, port: actualPort, host });
+    });
+  });
+}
+
+// Auto-run if executed directly as entry point
+const isDirectExecution =
+  process.argv[1] !== undefined &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectExecution) {
+  startGatewayServer()
+    .catch((err) => {
+      console.error("[pieces-for-all] Failed to start gateway server:", err);
+      process.exit(1);
+    });
+}
