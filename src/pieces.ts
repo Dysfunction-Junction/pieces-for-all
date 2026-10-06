@@ -79,6 +79,13 @@ const RECENT_ACTIVITY_WORDS = new Set([
   "work", "doing", "done", "last", "week", "stuff", "latest", "current", "now",
 ]);
 
+export function assertLocalPiecesRoute(path: string): void {
+  const pathname = path.split("?")[0] ?? path;
+  if (pathname === "/qgpt" || pathname.startsWith("/qgpt/")) {
+    throw new Error("Refusing Pieces /qgpt route. Use local asset and workstream routes.");
+  }
+}
+
 export function isRecencyQuery(keywords: string[]): boolean {
   return keywords.length === 0 || keywords.every((word) => RECENT_ACTIVITY_WORDS.has(word));
 }
@@ -174,6 +181,7 @@ export class PiecesClient {
   private readonly baseUrl: string;
   private readonly defaultTimeoutMs: number;
   private readonly fetch: typeof fetch;
+  private cachedApplication: Record<string, unknown> | null = null;
 
   constructor(options: PiecesClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? process.env.PIECES_BASE_URL ?? DEFAULT_PIECES_BASE_URL).replace(/\/$/, "");
@@ -186,6 +194,7 @@ export class PiecesClient {
   }
 
   private async request(path: string, init?: RequestInit, timeoutMs = this.defaultTimeoutMs): Promise<Response> {
+    assertLocalPiecesRoute(path);
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const signal = combineSignals([init?.signal, timeoutSignal]);
 
@@ -695,6 +704,86 @@ export class PiecesClient {
         error: `Workstream summaries exception: ${err instanceof Error ? err.message : String(err)}`,
       };
     }
+  }
+
+  /**
+   * Save a text memory through the local asset route.
+   * POST /assets/create uses an application already registered in PiecesOS.
+   */
+  async createAsset(input: { name: string; content: string }, options: { signal?: AbortSignal } = {}): Promise<{ ok: true; id: string } | { ok: false; error: string }> {
+    const first = await this.createAssetOnce(input, options);
+    if (first.ok || !/timeout|aborted/i.test(first.error)) return first;
+    return this.createAssetOnce(input, options);
+  }
+
+  private async createAssetOnce(input: { name: string; content: string }, options: { signal?: AbortSignal } = {}): Promise<{ ok: true; id: string } | { ok: false; error: string }> {
+    try {
+      const application = await this.registeredApplication(options.signal);
+      if (!application) {
+        return { ok: false, error: "No registered local Pieces application was found." };
+      }
+
+      const res = await this.request(
+        "/assets/create?transferables=false",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            type: "SEEDED_ASSET",
+            asset: {
+              application,
+              metadata: { name: input.name, mechanism: "MANUAL" },
+              format: {
+                fragment: {
+                  string: { raw: input.content },
+                },
+              },
+            },
+          }),
+          signal: options.signal,
+        },
+        45000
+      );
+
+      const raw = await res.text();
+      if (!res.ok) {
+        return { ok: false, error: `Asset create failed: HTTP ${res.status}` };
+      }
+
+      let id = "";
+      try {
+        const parsed = JSON.parse(raw) as { id?: unknown };
+        if (typeof parsed.id === "string") id = parsed.id;
+      } catch {
+        id = "";
+      }
+      if (!id) return { ok: false, error: "Asset create returned no id." };
+      return { ok: true, id };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private async registeredApplication(signal?: AbortSignal): Promise<Record<string, unknown> | null> {
+    if (this.cachedApplication) return this.cachedApplication;
+    const res = await this.request("/applications", { signal }, 15000);
+    if (!res.ok) return null;
+    const payload = await res.json() as { iterable?: unknown };
+    if (!Array.isArray(payload.iterable)) return null;
+
+    const apps = payload.iterable.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object");
+    const preferred = apps.find((app) => app.name === "PIECES_FOR_DEVELOPERS_CLI") ?? apps[0];
+    if (!preferred) return null;
+    if (typeof preferred.id !== "string" || typeof preferred.name !== "string") return null;
+    this.cachedApplication = {
+      id: preferred.id,
+      name: preferred.name,
+      platform: preferred.platform,
+      version: preferred.version,
+      onboarded: preferred.onboarded,
+      privacy: preferred.privacy,
+    };
+    return this.cachedApplication;
   }
 
   /**

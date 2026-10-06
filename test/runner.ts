@@ -17,6 +17,7 @@ const testFiles = [
   join(__dirname, "openrouter.test.ts"),
   join(__dirname, "subscription.test.ts"),
   join(__dirname, "pieces.test.ts"),
+  join(__dirname, "memories.test.ts"),
   join(__dirname, "server.test.ts"),
 ];
 

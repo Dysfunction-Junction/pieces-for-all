@@ -22,6 +22,14 @@ import { OpenRouterClient, OpenRouterError, sanitizeDiagnostics } from "./openro
 import { PiecesClient, ContextResult, combineSignals } from "./pieces.js";
 import { loadEnv } from "./env.js";
 import { ReasoningClient, resolveReasoningClient } from "./reasoning.js";
+import {
+  appendMemoryLog,
+  buildMemoryPrompt,
+  DEFAULT_MEMORY_LOG,
+  formatPiecesMaterial,
+  parseDistilledMemories,
+  RECENT_CAPTURE_QUERY,
+} from "./memories.js";
 
 function safeCompareTokens(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
@@ -47,6 +55,8 @@ export interface ServerConfig {
   openRouterClient?: OpenRouterClient;
   reasoningClient?: ReasoningClient;
   gatewayToken?: string;
+  memoryLogPath?: string;
+  saveMemoriesToPieces?: boolean;
 }
 
 export interface AskRequestBody {
@@ -208,6 +218,8 @@ export function createGatewayApp(config: ServerConfig = {}) {
   const pieces = config.piecesClient ?? new PiecesClient();
   const openRouter = config.openRouterClient ?? new OpenRouterClient();
   const reasoning = config.reasoningClient ?? resolveReasoningClient(openRouter);
+  const memoryLogPath = config.memoryLogPath ?? DEFAULT_MEMORY_LOG;
+  const saveMemoriesToPieces = config.saveMemoriesToPieces ?? true;
   const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
   const startTime = Date.now();
   let activeInferences = 0;
@@ -488,8 +500,97 @@ export function createGatewayApp(config: ServerConfig = {}) {
       return;
     }
 
+    // POST /memorize — local workstream capture to local assets. Never calls /qgpt.
+    if (method === "POST" && pathname === "/memorize") {
+      if (!reasoning.hasCredentials()) {
+        sendJson(res, 503, missingReasoningPayload(reasoning), origin);
+        return;
+      }
+      if (activeInferences >= MAX_CONCURRENT_INFERENCES) {
+        sendJson(res, 429, { error: "Server busy: Maximum concurrent inferences reached. Please retry shortly." }, origin);
+        return;
+      }
+      activeInferences++;
+      const abortController = new AbortController();
+      const onClientClose = () => {
+        if (!res.writableEnded) abortController.abort();
+      };
+      res.on("close", onClientClose);
+      try {
+        const context = await pieces.gatherContext(RECENT_CAPTURE_QUERY, {
+          signal: combineSignals([abortController.signal, AbortSignal.timeout(25_000)]),
+        });
+        const loggedAt = new Date().toISOString();
+        if (!context.piecesAvailable || context.snippets.length === 0) {
+          sendJson(res, 200, {
+            logged: 0,
+            piecesSaved: 0,
+            logFile: memoryLogPath,
+            route: "local",
+            qgpt: false,
+            memories: [],
+            message: "No local capture events were available to distill.",
+          }, origin);
+          return;
+        }
+
+        const { systemPrompt, userPrompt } = buildMemoryPrompt(context.formattedNotes);
+        const completion = await reasoning.chat(userPrompt, systemPrompt, { signal: abortController.signal });
+        const distilled = parseDistilledMemories(completion.content);
+        const memories: Array<{ title: string; piecesSaved: boolean; assetId?: string; error?: string }> = [];
+
+        for (const memory of distilled) {
+          let piecesSaved = false;
+          let assetId: string | undefined;
+          let error: string | undefined;
+          if (saveMemoriesToPieces) {
+            const saved = await pieces.createAsset(
+              { name: memory.title, content: formatPiecesMaterial(memory, loggedAt) },
+              { signal: abortController.signal }
+            );
+            piecesSaved = saved.ok;
+            if (saved.ok) assetId = saved.id;
+            else error = saved.error;
+          }
+          await appendMemoryLog(memoryLogPath, {
+            loggedAt,
+            title: memory.title,
+            body: memory.body,
+            piecesSaved,
+            piecesError: error,
+            eventCount: context.snippets.length,
+          });
+          memories.push({ title: memory.title, piecesSaved, assetId, error });
+        }
+
+        sendJson(res, 200, {
+          logged: memories.length,
+          piecesSaved: memories.filter((memory) => memory.piecesSaved).length,
+          logFile: memoryLogPath,
+          route: "local",
+          qgpt: false,
+          model: completion.model,
+          memories,
+        }, origin);
+      } catch (err) {
+        if (err instanceof OpenRouterError) {
+          const status = (err.status === 401 || err.code === "API_ERROR") ? 502 : err.status;
+          sendJson(res, status, { error: err.message, code: err.status === 401 ? "UPSTREAM_AUTH_FAILED" : err.code }, origin);
+          return;
+        }
+        sendJson(res, 500, {
+          error: "Internal error while distilling local capture.",
+          details: sanitizeDiagnostics(err instanceof Error ? err.message : String(err)),
+        }, origin);
+      } finally {
+        activeInferences--;
+        res.removeListener("close", onClientClose);
+      }
+      return;
+    }
+
     // 404 for any other route
-    sendJson(res, 404, { error: "Not Found", availableRoutes: ["GET /health", "POST /ask"] }, origin);
+    sendJson(res, 404, { error: "Not Found", availableRoutes: ["GET /health", "POST /ask", "POST /memorize"] }, origin);
   };
 
   return { handleRequest, pieces, openRouter, reasoning };
