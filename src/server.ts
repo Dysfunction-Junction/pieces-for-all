@@ -2,8 +2,8 @@
  * Pieces For All - Local Gateway Server
  *
  * Exposes a local HTTP API strictly on 127.0.0.1:
- * - GET  /health : Reports PiecesOS connectivity and OpenRouter key status (never echoes the key)
- * - POST /ask    : Gathers memory context from PiecesOS and invokes OpenRouter for grounded answers
+ * - GET  /health : Reports PiecesOS connectivity and reasoning readiness (never echoes keys)
+ * - POST /ask    : Gathers memory context from PiecesOS and invokes the selected reasoning provider
  *
  * Security & Reliability Features:
  * - Strict Host & Origin validation (guards against browser DNS-rebinding and cross-origin attacks)
@@ -18,9 +18,10 @@ import { createServer, IncomingMessage, ServerResponse, Server } from "node:http
 import { timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
-import { OpenRouterClient, OpenRouterError, DEFAULT_OPENROUTER_MODEL, sanitizeDiagnostics } from "./openrouter.js";
+import { OpenRouterClient, OpenRouterError, sanitizeDiagnostics } from "./openrouter.js";
 import { PiecesClient, ContextResult, combineSignals } from "./pieces.js";
 import { loadEnv } from "./env.js";
+import { ReasoningClient, resolveReasoningClient } from "./reasoning.js";
 
 function safeCompareTokens(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
@@ -44,6 +45,7 @@ export interface ServerConfig {
   host?: string;
   piecesClient?: PiecesClient;
   openRouterClient?: OpenRouterClient;
+  reasoningClient?: ReasoningClient;
   gatewayToken?: string;
 }
 
@@ -159,9 +161,53 @@ export function buildGroundedPrompt(query: string, context: ContextResult): { sy
   return { systemPrompt, userPrompt };
 }
 
+function missingReasoningPayload(reasoning: ReasoningClient): { error: string; code: string } {
+  if (reasoning.provider === "claude") {
+    return {
+      error: "Claude subscription is not signed in. Run `claude` once and log in with the Claude plan you already pay for.",
+      code: "MISSING_SUBSCRIPTION",
+    };
+  }
+  if (reasoning.provider === "codex") {
+    return {
+      error: "ChatGPT subscription is not signed in. Run `codex` once and log in with the ChatGPT plan you already pay for.",
+      code: "MISSING_SUBSCRIPTION",
+    };
+  }
+  if (reasoning.provider === "antigravity") {
+    return {
+      error: "Antigravity is not signed in. Run `agy` once and log in with the Antigravity subscription you already pay for.",
+      code: "MISSING_SUBSCRIPTION",
+    };
+  }
+  return {
+    error: "OpenRouter API key is not configured. Set OPENROUTER_API_KEY in your environment to enable LLM reasoning.",
+    code: "MISSING_API_KEY",
+  };
+}
+
+function readyMessage(piecesOk: boolean, piecesBaseUrl: string, reasoning: ReasoningClient): string {
+  if (!piecesOk) {
+    return "PiecesOS is offline on " + piecesBaseUrl + ". Start os_server.exe for local memory context.";
+  }
+  if (!reasoning.hasCredentials()) {
+    return missingReasoningPayload(reasoning).error;
+  }
+  if (reasoning.billing === "subscription") {
+    const plan = reasoning.provider === "claude"
+      ? "Claude"
+      : reasoning.provider === "codex"
+      ? "ChatGPT"
+      : "Antigravity";
+    return `Pieces For All gateway is fully operational. Reasoning uses your ${plan} subscription.`;
+  }
+  return "Pieces For All gateway is fully operational.";
+}
+
 export function createGatewayApp(config: ServerConfig = {}) {
   const pieces = config.piecesClient ?? new PiecesClient();
   const openRouter = config.openRouterClient ?? new OpenRouterClient();
+  const reasoning = config.reasoningClient ?? resolveReasoningClient(openRouter);
   const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
   const startTime = Date.now();
   let activeInferences = 0;
@@ -223,8 +269,9 @@ export function createGatewayApp(config: ServerConfig = {}) {
       const hasKey = openRouter.hasApiKey();
       const model = openRouter.getModel();
       const uptimeSeconds = Math.round((Date.now() - startTime) / 1000);
+      const reasoningReady = reasoning.hasCredentials();
 
-      const isHealthy = piecesHealth.ok && hasKey;
+      const isHealthy = piecesHealth.ok && reasoningReady;
       const responseData = {
         status: isHealthy ? "ok" : "degraded",
         uptimeSeconds,
@@ -239,11 +286,13 @@ export function createGatewayApp(config: ServerConfig = {}) {
           keyConfigured: hasKey,
           model,
         },
-        message: !piecesHealth.ok
-          ? "PiecesOS is offline on " + pieces.getBaseUrl() + ". Start os_server.exe for local memory context."
-          : !hasKey
-          ? "OpenRouter API key is missing. Set OPENROUTER_API_KEY environment variable."
-          : "Pieces For All gateway is fully operational.",
+        reasoning: {
+          provider: reasoning.provider,
+          billing: reasoning.billing,
+          ready: reasoningReady,
+          model: reasoning.getModel(),
+        },
+        message: readyMessage(piecesHealth.ok, pieces.getBaseUrl(), reasoning),
       };
 
       sendJson(res, 200, responseData, origin);
@@ -383,24 +432,20 @@ export function createGatewayApp(config: ServerConfig = {}) {
       res.on("close", onClientClose);
 
       try {
-        // Check OpenRouter key presence
-        if (!openRouter.hasApiKey()) {
-          sendJson(res, 503, {
-            error: "OpenRouter API key is not configured. Set OPENROUTER_API_KEY in your environment to enable LLM reasoning.",
-            code: "MISSING_API_KEY",
-          }, origin);
+        if (!reasoning.hasCredentials()) {
+          sendJson(res, 503, missingReasoningPayload(reasoning), origin);
           return;
         }
 
-        // Gather context from PiecesOS with client cancellation propagation and 8s overall deadline
-        const ctxSignal = combineSignals([abortController.signal, AbortSignal.timeout(8000)]);
+        // Indexed searches are bounded, but a cold PiecesOS library can still take
+        // several seconds. Leave room for that plus the OpenRouter round trip.
+        const ctxSignal = combineSignals([abortController.signal, AbortSignal.timeout(25_000)]);
         const context = await pieces.gatherContext(query.trim(), { signal: ctxSignal });
 
         // Prepare prompts for OpenRouter
         const { systemPrompt, userPrompt } = buildGroundedPrompt(query.trim(), context);
 
-        // Invoke OpenRouter with cancellation signal
-        const completion = await openRouter.chat(userPrompt, systemPrompt, {
+        const completion = await reasoning.chat(userPrompt, systemPrompt, {
           model: requestedModel ? (requestedModel as string).trim() : undefined,
           signal: abortController.signal,
         });
@@ -447,7 +492,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
     sendJson(res, 404, { error: "Not Found", availableRoutes: ["GET /health", "POST /ask"] }, origin);
   };
 
-  return { handleRequest, pieces, openRouter };
+  return { handleRequest, pieces, openRouter, reasoning };
 }
 
 export function startGatewayServer(config: ServerConfig = {}): Promise<{ server: Server; port: number; host: string }> {
@@ -465,9 +510,11 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
     });
   });
 
-  // Set timeouts to guard against slow-drip HTTP client denial-of-service
-  server.requestTimeout = 15_000;
-  server.headersTimeout = 10_000;
+  // headersTimeout limits slow-drip clients. requestTimeout must stay above
+  // retrieval (25s) plus a subscription CLI call (60s).
+  server.requestTimeout = 120_000;
+  server.headersTimeout = 20_000;
+  server.timeout = 0;
 
   const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
 

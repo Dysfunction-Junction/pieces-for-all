@@ -73,6 +73,52 @@ export const STOPWORDS = new Set([
   "can", "not", "but", "all", "any", "some", "our", "your", "they", "them", "then"
 ]);
 
+/** Words that mean "show me recent activity" rather than a topical search. */
+const RECENT_ACTIVITY_WORDS = new Set([
+  "been", "working", "recently", "recent", "lately", "today", "yesterday",
+  "work", "doing", "done", "last", "week", "stuff", "latest", "current", "now",
+]);
+
+export function isRecencyQuery(keywords: string[]): boolean {
+  return keywords.length === 0 || keywords.every((word) => RECENT_ACTIVITY_WORDS.has(word));
+}
+
+function readSummaryText(item: any): string {
+  if (!item || typeof item !== "object") return "";
+  const direct = [item.text, item.summary?.text, item.annotation?.text];
+  for (const value of direct) {
+    if (typeof value === "string" && value.trim().length > 0) return value;
+  }
+
+  const buckets = [item.annotations?.iterable, item.summary?.annotations?.iterable];
+  let fallback = "";
+  for (const bucket of buckets) {
+    if (!Array.isArray(bucket)) continue;
+    for (const ann of bucket) {
+      const node = ann?.annotation ?? ann;
+      if (typeof node?.text !== "string" || node.text.trim().length === 0) continue;
+      if (node.type === "SUMMARY") return node.text;
+      if (!fallback) fallback = node.text;
+    }
+  }
+  return fallback;
+}
+
+function readIterable(body: unknown): any[] {
+  if (!body || typeof body !== "object") return [];
+  const record = body as Record<string, any>;
+  if (Array.isArray(record.iterable)) return record.iterable;
+  const nested =
+    record.workstreamEvents ??
+    record.workstream_events ??
+    record.workstreamSummaries ??
+    record.workstream_summaries;
+  if (nested && typeof nested === "object" && Array.isArray(nested.iterable)) {
+    return nested.iterable;
+  }
+  return [];
+}
+
 export function combineSignals(signals: (AbortSignal | null | undefined)[]): AbortSignal {
   const activeSignals = signals.filter((s): s is AbortSignal => Boolean(s));
   if (activeSignals.length === 0) return new AbortController().signal;
@@ -247,7 +293,13 @@ export class PiecesClient {
     }
 
     try {
-      const res = await this.request(`/assets/search?query=${encodeURIComponent(query)}`, { signal: options.signal }, 8000);
+      // transferables=false keeps the search index response small. The default
+      // (true) embeds file bytes and stalls on a real PiecesOS library.
+      const res = await this.request(
+        `/assets/search?query=${encodeURIComponent(query)}&transferables=false`,
+        { signal: options.signal },
+        8000
+      );
       if (!res.ok) {
         return {
           status: "failed",
@@ -351,8 +403,9 @@ export class PiecesClient {
   }
 
   /**
-   * Fetch workstream events from GET /workstream_events and score them against the query.
-   * Preserves errors rather than silently returning empty array.
+   * Fetch a bounded recent window of workstream events, then score them.
+   * Never calls GET /workstream_events: that snapshot serializes the whole
+   * long-term memory database and stalls PiecesOS.
    */
   async fetchRelevantWorkstreamEvents(query: string, limit = MAX_EVENT_SNIPPETS, options: { signal?: AbortSignal } = {}): Promise<SourceRetrievalResult> {
     if (options.signal?.aborted) {
@@ -360,27 +413,69 @@ export class PiecesClient {
     }
 
     try {
-      const res = await this.request("/workstream_events", { signal: options.signal }, 8000);
-      if (!res.ok) {
+      const windowSize = 12;
+      const idRes = await this.request(
+        `/workstream_events/identifiers?limit=${windowSize}`,
+        { signal: options.signal },
+        8000
+      );
+      if (!idRes.ok) {
         return {
           status: "failed",
           snippets: [],
-          error: `Workstream events failed: HTTP ${res.status}`,
+          error: `Workstream events failed: HTTP ${idRes.status}`,
         };
       }
 
-      const body = (await res.json()) as any;
-      const iterable: WorkstreamEvent[] = Array.isArray(body?.iterable) ? body.iterable : [];
+      let iterable: WorkstreamEvent[] = readIterable(await idRes.json());
+      const alreadyHasText = iterable.some((event) => typeof event.readable === "string" && event.readable.trim().length > 0);
+
+      if (!alreadyHasText) {
+        const ids = iterable
+          .map((event) => event.id)
+          .filter((id): id is string => typeof id === "string" && id.length > 0)
+          .slice(0, windowSize);
+
+        if (ids.length === 0) {
+          return { status: "ok", snippets: [] };
+        }
+
+        const batchRes = await this.request(
+          "/workstream_events/batch/fetch?transferables=false",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ workstreamEvents: { iterable: ids.map((id) => ({ id })) } }),
+            signal: options.signal,
+          },
+          8000
+        );
+        if (!batchRes.ok) {
+          return {
+            status: "failed",
+            snippets: [],
+            error: `Workstream event batch failed: HTTP ${batchRes.status}`,
+          };
+        }
+        iterable = readIterable(await batchRes.json());
+      }
 
       const keywords = this.extractKeywords(query);
+      const recencyQuery = isRecencyQuery(keywords);
       const scored = iterable
         .map((event) => {
-          const readable = typeof event.readable === "string" ? event.readable : "(unspecified event)";
+          const readable = typeof event.readable === "string" && event.readable.trim().length > 0
+            ? event.readable
+            : "(unspecified event)";
           const excerpt = extractExcerpt(readable, keywords, MAX_SNIPPET_CHARS);
           const score = keywords.length === 0 ? 0 : this.scoreText(excerpt, keywords);
           return { event, excerpt, score };
         })
-        .filter(({ score }) => score > 0);
+        .filter(({ event, score }) => {
+          const hasText = typeof event.readable === "string" && event.readable.trim().length > 0;
+          if (!hasText) return false;
+          return score > 0 || recencyQuery;
+        });
 
       scored.sort((a, b) => {
         if (b.score !== a.score) return b.score - a.score;
@@ -416,8 +511,8 @@ export class PiecesClient {
   }
 
   /**
-   * Fetch workstream summaries with strict relevance filtering and recency ordering.
-   * Prevents unrelated summaries from polluting context.
+   * Search workstream summaries through the indexed search endpoint.
+   * GET /workstream_summaries snapshots every summary and stalls a real library.
    */
   async fetchWorkstreamSummaries(query: string, limit = MAX_SUMMARY_SNIPPETS, options: { signal?: AbortSignal } = {}): Promise<SourceRetrievalResult> {
     if (options.signal?.aborted) {
@@ -425,7 +520,28 @@ export class PiecesClient {
     }
 
     try {
-      const res = await this.request("/workstream_summaries", { signal: options.signal }, 8000);
+      const keywords = this.extractKeywords(query);
+      const searchBody = {
+        engines: {
+          type: "OR",
+          iterable: [
+            {
+              query,
+              full_text: { exact: false },
+            },
+          ],
+        },
+      };
+      const res = await this.request(
+        "/workstream_summaries/search?transferables=true",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(searchBody),
+          signal: options.signal,
+        },
+        8000
+      );
       if (!res.ok) {
         return {
           status: "failed",
@@ -434,42 +550,73 @@ export class PiecesClient {
         };
       }
 
-      const body = (await res.json()) as any;
-      const items: any[] = Array.isArray(body?.iterable) ? body.iterable : [];
-      const keywords = this.extractKeywords(query);
-
-      // If query has no keywords or no items found, return clean empty
-      if (keywords.length === 0 || items.length === 0) {
-        return {
-          status: "ok",
-          snippets: [],
-        };
+      const items: any[] = readIterable(await res.json());
+      if (items.length === 0) {
+        return { status: "ok", snippets: [] };
       }
 
-      const candidates: Array<{ id: string; name: string; created: string; createdSort: string; titleScore: number }> = items.map((item) => {
-        const name = typeof item.name === "string" ? item.name : "Workstream Summary";
-        const titleScore = this.scoreText(name, keywords);
+      const recencyQuery = isRecencyQuery(keywords);
+      const candidates: Array<{ id: string; name: string; created: string; createdSort: string; titleScore: number; inlineText: string; similarity: number }> = items.map((item) => {
+        const summary = item.summary ?? item;
+        const name = typeof summary.name === "string"
+          ? summary.name
+          : typeof item.name === "string"
+            ? item.name
+            : "Workstream Summary";
+        const inlineText = readSummaryText(item);
+        const titleScore = keywords.length === 0 ? 0 : this.scoreText(`${name} ${inlineText}`, keywords);
         return {
-          id: item.id ?? item.identifier ?? "",
+          id: item.identifier ?? item.id ?? summary.id ?? summary.identifier ?? "",
           name,
-          created: item.created?.readable ?? item.created?.value ?? "",
-          createdSort: item.created?.value ?? item.updated?.value ?? (item.created?.readable ?? ""),
+          created: summary.created?.readable ?? summary.created?.value ?? item.created?.readable ?? "",
+          createdSort: summary.created?.value ?? summary.updated?.value ?? item.created?.value ?? item.created?.readable ?? "",
           titleScore,
+          inlineText,
+          similarity: typeof item.similarity === "number" ? item.similarity : 0,
         };
       });
 
-      // Prioritize candidates with matching titles, then sort by ISO recency
       candidates.sort((a, b) => {
+        if (b.similarity !== a.similarity) return b.similarity - a.similarity;
         if (b.titleScore !== a.titleScore) return b.titleScore - a.titleScore;
         return b.createdSort.localeCompare(a.createdSort);
       });
-      const topCandidates = candidates.slice(0, 10);
+      const topCandidates = candidates
+        .filter((item) => recencyQuery || item.titleScore > 0 || item.inlineText.length === 0)
+        .slice(0, 10);
+
+      if (topCandidates.length === 0) {
+        return { status: "ok", snippets: [] };
+      }
 
       let hydrationFailures = 0;
       const hydrationErrors: string[] = [];
 
+      const toSnippet = (
+        item: (typeof topCandidates)[number],
+        text: string,
+        score: number
+      ): ContextSnippet => ({
+        source: "summary",
+        title: `Summary: ${item.name}`,
+        content: extractExcerpt(text, keywords, MAX_SNIPPET_CHARS),
+        timestamp: item.created,
+        sortKey: item.createdSort,
+        id: item.id,
+        relevanceScore: score,
+      });
+
       // Parallelize hydration using Promise.all across top candidates
       const hydrationPromises = topCandidates.map(async (item): Promise<ContextSnippet | null> => {
+        if (item.inlineText.trim().length > 0) {
+          const keywordScore = keywords.length === 0 ? 0 : this.scoreText(item.name + " " + item.inlineText, keywords);
+          const score = Math.max(keywordScore, item.titleScore);
+          if (score > 0 || recencyQuery) {
+            return toSnippet(item, item.inlineText, score);
+          }
+          return null;
+        }
+
         if (options.signal?.aborted) {
           hydrationFailures++;
           return null;
@@ -483,9 +630,10 @@ export class PiecesClient {
             return null;
           }
           const detail = (await detailRes.json()) as any;
+          const inline = readSummaryText(detail);
           const annotationIds: string[] = Object.keys(detail?.annotations?.indices ?? {});
 
-          let summaryText: string | null = null;
+          let summaryText: string | null = inline.length > 0 ? inline : null;
           for (const annId of annotationIds.slice(0, 3)) {
             if (options.signal?.aborted) break;
             const annRes = await this.request(`/annotation/${encodeURIComponent(annId)}`, { signal: options.signal }, 2000);
@@ -503,19 +651,10 @@ export class PiecesClient {
           }
 
           if (summaryText) {
-            const excerpt = extractExcerpt(summaryText, keywords, MAX_SNIPPET_CHARS);
-            const score = this.scoreText(item.name + " " + excerpt, keywords);
-            // Strictly gate: must match at least one query keyword
-            if (score > 0) {
-              return {
-                source: "summary",
-                title: `Summary: ${item.name}`,
-                content: excerpt,
-                timestamp: item.created,
-                sortKey: item.createdSort,
-                id: item.id,
-                relevanceScore: score,
-              };
+            const keywordScore = keywords.length === 0 ? 0 : this.scoreText(item.name + " " + summaryText, keywords);
+            const score = Math.max(keywordScore, item.titleScore);
+            if (score > 0 || recencyQuery) {
+              return toSnippet(item, summaryText, score);
             }
           }
         } catch (hErr) {
@@ -563,7 +702,7 @@ export class PiecesClient {
    * Accurately tracks per-source retrieval status and distinguishes failed searches
    * from successful empty searches.
    */
-  async gatherContext(query: string, options: { signal?: AbortSignal } = {}): Promise<ContextResult> {
+  async gatherContext(query: string, options: { signal?: AbortSignal; deepSearch?: boolean } = {}): Promise<ContextResult> {
     const health = await this.checkHealth(1500, options.signal);
     if (!health.ok) {
       return {
@@ -581,10 +720,16 @@ export class PiecesClient {
       };
     }
 
+    // Full-library asset and summary search stalls PiecesOS 12.6.2 on a real
+    // long-term memory database (the request keeps running after the client
+    // gives up and can crash os_server). Recent workstream events are bounded
+    // and are the default context. Set deepSearch to also query assets/summaries.
+    const deepSearch = options.deepSearch === true;
+    const skipped: SourceRetrievalResult = { status: "skipped", snippets: [] };
     const [assetsResult, eventsResult, summariesResult] = await Promise.all([
-      this.searchAssets(query, MAX_ASSET_SNIPPETS, options),
+      deepSearch ? this.searchAssets(query, MAX_ASSET_SNIPPETS, options) : Promise.resolve(skipped),
       this.fetchRelevantWorkstreamEvents(query, MAX_EVENT_SNIPPETS, options),
-      this.fetchWorkstreamSummaries(query, MAX_SUMMARY_SNIPPETS, options),
+      deepSearch ? this.fetchWorkstreamSummaries(query, MAX_SUMMARY_SNIPPETS, options) : Promise.resolve(skipped),
     ]);
 
     const errors: string[] = [];
@@ -599,10 +744,11 @@ export class PiecesClient {
     ];
 
     const sourceStatuses = [assetsResult.status, eventsResult.status, summariesResult.status];
+    const attempted = sourceStatuses.filter((status) => status !== "skipped");
     let retrievalStatus: "ok" | "degraded" | "failed" = "ok";
-    if (sourceStatuses.every((s) => s === "failed")) {
+    if (attempted.length > 0 && attempted.every((status) => status === "failed")) {
       retrievalStatus = "failed";
-    } else if (sourceStatuses.some((s) => s === "failed" || s === "degraded")) {
+    } else if (attempted.some((status) => status === "failed" || status === "degraded")) {
       retrievalStatus = "degraded";
     }
 

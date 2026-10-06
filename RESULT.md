@@ -42,7 +42,7 @@ flowchart TD
 
 ### Request Lifecycle (`POST /ask`):
 1. **Security & Input Validation:** Rejects non-loopback Host headers, enforces optional `GATEWAY_TOKEN`, validates Content-Type (`application/json`), validates query length and model characters, and enforces `OPENROUTER_ALLOWED_MODELS` if configured.
-2. **PiecesOS Memory Retrieval:** Searches local assets (`/assets/search`), fetches workstream events (`/workstream_events`), and hydrates workstream summaries (`/workstream_summaries`) with strict relevance keyword scoring and recency sorting.
+2. **PiecesOS Memory Retrieval:** Searches local assets (`GET /assets/search?transferables=false`), loads a bounded recent window of workstream events (`GET /workstream_events/identifiers?limit=` then `POST /workstream_events/batch/fetch`), and searches summaries (`POST /workstream_summaries/search`). Full-library snapshots are not used, because they stall a real PiecesOS database.
 3. **Prompt Grounding:** Synthesizes numbered source citations (`[1] Asset: ...`, `[2] Workstream Event: ...`) into the system and user prompts sent to the LLM.
 4. **OpenRouter Completion:** Sends the grounded request to OpenRouter using the user's API key with timeout (30s) and client abort signal chaining.
 5. **Clean Response:** Emits the synthesized answer, structured source citations, and memory status (`grounded`, `piecesConnected`, `model`).

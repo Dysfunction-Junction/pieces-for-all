@@ -4,10 +4,12 @@ import { createServer, request } from "node:http";
 import { createGatewayApp } from "../src/server.js";
 import { PiecesClient } from "../src/pieces.js";
 import { OpenRouterClient } from "../src/openrouter.js";
+import type { ReasoningClient } from "../src/reasoning.js";
 
 // Ensure tests are isolated from host developer .env variables
 delete process.env.GATEWAY_TOKEN;
 delete process.env.PIECES_GATEWAY_TOKEN;
+delete process.env.REASONING_PROVIDER;
 
 function makeLocalRequest(
   server: any,
@@ -295,35 +297,18 @@ test("Server /ask - happy path gathers PiecesOS context and returns grounded ans
     if (urlStr.endsWith("/.well-known/health")) {
       return new Response("ok:uuid", { status: 200 });
     }
-    if (urlStr.includes("/assets/search")) {
-      return new Response(
-        JSON.stringify({
-          iterable: [
-            {
-              asset: {
-                id: "asset-42",
-                name: "TypeScript Tips",
-                updated: { readable: "Yesterday" },
-              },
-            },
-          ],
-        }),
-        { status: 200 }
-      );
+    if (urlStr.includes("/workstream_events/identifiers")) {
+      return new Response(JSON.stringify({ iterable: [{ id: "evt-42" }] }), { status: 200 });
     }
-    if (urlStr.includes("/asset/asset-42")) {
+    if (urlStr.includes("/workstream_events/batch/fetch")) {
       return new Response(
         JSON.stringify({
-          id: "asset-42",
-          name: "TypeScript Tips",
-          formats: {
+          workstreamEvents: {
             iterable: [
               {
-                fragment: {
-                  string: {
-                    raw: "Always enable strict: true in tsconfig.json.",
-                  },
-                },
+                id: "evt-42",
+                readable: "TypeScript Tips note: Always enable strict: true in tsconfig.json.",
+                updated: { value: "2026-10-05T12:00:00Z" },
               },
             ],
           },
@@ -539,7 +524,7 @@ test("Server /ask - when asset detail hydration fails, produces ungrounded answe
     if (urlStr.includes("/asset/")) {
       return new Response("Internal Server Error", { status: 500 });
     }
-    return new Response("{}", { status: 200 });
+    return new Response("Internal Server Error", { status: 500 });
   };
 
   let receivedSystemPrompt = "";
@@ -643,6 +628,97 @@ test("Server /ask - enforces OPENROUTER_ALLOWED_MODELS when configured", async (
     } else {
       delete process.env.OPENROUTER_ALLOWED_MODELS;
     }
+    srv.close();
+  }
+});
+
+test("Server /ask - uses a signed-in subscription without an OpenRouter key", async () => {
+  const mockPiecesFetch: typeof fetch = async (url) => {
+    const urlStr = String(url);
+    if (urlStr.endsWith("/.well-known/health")) return new Response("ok:uuid", { status: 200 });
+    if (urlStr.endsWith("/.well-known/version")) return new Response("12.6.0", { status: 200 });
+    return new Response("not found", { status: 404 });
+  };
+
+  let sawPrompt = false;
+  const reasoning: ReasoningClient = {
+    provider: "claude",
+    billing: "subscription",
+    hasCredentials: () => true,
+    getModel: () => "claude-subscription",
+    chat: async (prompt) => {
+      sawPrompt = prompt.includes("Question:");
+      return { id: "sub-1", content: "Answer from the Claude subscription.", model: "claude-subscription" };
+    },
+  };
+
+  const pieces = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: mockPiecesFetch });
+  const app = createGatewayApp({
+    piecesClient: pieces,
+    openRouterClient: new OpenRouterClient({ apiKey: "" }),
+    reasoningClient: reasoning,
+  });
+  const srv = createServer(app.handleRequest);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+
+  try {
+    const health = await makeLocalRequest(srv, { method: "GET", path: "/health" });
+    assert.equal(health.status, 200);
+    assert.equal(health.body.status, "ok");
+    assert.equal(health.body.openRouter.keyConfigured, false);
+    assert.equal(health.body.reasoning.provider, "claude");
+    assert.equal(health.body.reasoning.billing, "subscription");
+    assert.equal(health.body.reasoning.ready, true);
+    assert.equal(JSON.stringify(health.body).includes("sk-"), false);
+
+    const ask = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/ask",
+      body: { query: "What was I doing?" },
+    });
+    assert.equal(ask.status, 200);
+    assert.equal(ask.body.answer, "Answer from the Claude subscription.");
+    assert.equal(ask.body.model, "claude-subscription");
+    assert.equal(sawPrompt, true);
+  } finally {
+    srv.close();
+  }
+});
+
+test("Server /ask - reports a missing subscription login instead of demanding an API key", async () => {
+  const reasoning: ReasoningClient = {
+    provider: "codex",
+    billing: "subscription",
+    hasCredentials: () => false,
+    getModel: () => "codex-subscription",
+    chat: async () => {
+      throw new Error("should not be called");
+    },
+  };
+  const pieces = new PiecesClient({
+    baseUrl: "http://127.0.0.1:1",
+    fetchFn: async () => {
+      throw new Error("pieces should not be called");
+    },
+  });
+  const app = createGatewayApp({
+    piecesClient: pieces,
+    openRouterClient: new OpenRouterClient({ apiKey: "" }),
+    reasoningClient: reasoning,
+  });
+  const srv = createServer(app.handleRequest);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+
+  try {
+    const res = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/ask",
+      body: { query: "hello" },
+    });
+    assert.equal(res.status, 503);
+    assert.equal(res.body.code, "MISSING_SUBSCRIPTION");
+    assert.match(res.body.error, /codex/i);
+  } finally {
     srv.close();
   }
 });

@@ -119,24 +119,28 @@ test("PiecesClient - searchAssets searches and hydrates snippets", async () => {
 });
 
 test("PiecesClient - fetchRelevantWorkstreamEvents scores and filters keywords", async () => {
-  const mockFetch: typeof fetch = async () => {
-    return new Response(
-      JSON.stringify({
-        iterable: [
-          {
-            id: "evt-1",
-            readable: "User researched OpenRouter gateway architecture in Chrome",
-            updated: { value: "2026-10-03T10:00:00Z" },
-          },
-          {
-            id: "evt-2",
-            readable: "Unrelated grocery shopping note",
-            updated: { value: "2026-10-03T10:05:00Z" },
-          },
-        ],
-      }),
-      { status: 200 }
-    );
+  const events = [
+    {
+      id: "evt-1",
+      readable: "User researched OpenRouter gateway architecture in Chrome",
+      updated: { value: "2026-10-03T10:00:00Z" },
+    },
+    {
+      id: "evt-2",
+      readable: "Unrelated grocery shopping note",
+      updated: { value: "2026-10-03T10:05:00Z" },
+    },
+  ];
+  const mockFetch: typeof fetch = async (url) => {
+    const urlStr = String(url);
+    assert.equal(urlStr.endsWith("/workstream_events"), false);
+    if (urlStr.includes("/workstream_events/identifiers")) {
+      return new Response(JSON.stringify({ iterable: events.map((event) => ({ id: event.id })) }), { status: 200 });
+    }
+    if (urlStr.includes("/workstream_events/batch/fetch")) {
+      return new Response(JSON.stringify({ workstreamEvents: { iterable: events } }), { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
   };
 
   const client = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: mockFetch });
@@ -151,38 +155,24 @@ test("PiecesClient - fetchRelevantWorkstreamEvents scores and filters keywords",
 test("PiecesClient - fetchWorkstreamSummaries applies relevance gating to prevent unrelated context leakage", async () => {
   const mockFetch: typeof fetch = async (url) => {
     const urlStr = String(url);
-    if (urlStr.endsWith("/workstream_summaries")) {
+    assert.equal(urlStr.endsWith("/workstream_summaries"), false);
+    if (urlStr.includes("/workstream_summaries/search")) {
       return new Response(
         JSON.stringify({
           iterable: [
-            { id: "sum-1", name: "Android Bridge Setup", created: { readable: "Yesterday" } },
-            { id: "sum-2", name: "Unrelated Cooking Notes", created: { readable: "2 days ago" } },
+            {
+              identifier: "sum-1",
+              similarity: 0.8,
+              summary: { id: "sum-1", name: "Android Bridge Setup", created: { readable: "Yesterday", value: "2026-10-02T12:00:00Z" } },
+              annotations: { iterable: [{ annotation: { type: "SUMMARY", text: "Configured the Android bridge relay on port 8766." } }] },
+            },
+            {
+              identifier: "sum-2",
+              similarity: 0.2,
+              summary: { id: "sum-2", name: "Unrelated Cooking Notes", created: { readable: "2 days ago", value: "2026-10-01T12:00:00Z" } },
+              annotations: { iterable: [{ annotation: { type: "SUMMARY", text: "Recipe for weeknight pasta." } }] },
+            },
           ],
-        }),
-        { status: 200 }
-      );
-    }
-    if (urlStr.includes("/workstream_summary/")) {
-      if (urlStr.includes("sum-1")) {
-        return new Response(
-          JSON.stringify({
-            annotations: { indices: { "ann-1": 1 } },
-          }),
-          { status: 200 }
-        );
-      }
-      return new Response(
-        JSON.stringify({
-          annotations: { indices: {} },
-        }),
-        { status: 200 }
-      );
-    }
-    if (urlStr.includes("/annotation/ann-1")) {
-      return new Response(
-        JSON.stringify({
-          type: "SUMMARY",
-          text: "Configured the Android bridge relay on port 8766.",
         }),
         { status: 200 }
       );
@@ -207,23 +197,26 @@ test("PiecesClient - fetchWorkstreamSummaries applies relevance gating to preven
 test("PiecesClient - fetchWorkstreamSummaries sorts chronologically using ISO timestamp over human string", async () => {
   const mockFetch: typeof fetch = async (url) => {
     const urlStr = String(url);
-    if (urlStr.endsWith("/workstream_summaries")) {
+    if (urlStr.includes("/workstream_summaries/search")) {
       return new Response(
         JSON.stringify({
           iterable: [
-            // "2 days ago" sorts alphabetically before "Yesterday", but "Yesterday" has a newer ISO date
-            { id: "sum-old", name: "Bridge Docs", created: { readable: "2 days ago", value: "2026-10-01T12:00:00Z" } },
-            { id: "sum-new", name: "Bridge Update", created: { readable: "Yesterday", value: "2026-10-02T12:00:00Z" } },
+            {
+              identifier: "sum-old",
+              similarity: 0.5,
+              summary: { id: "sum-old", name: "Bridge Docs", created: { readable: "2 days ago", value: "2026-10-01T12:00:00Z" } },
+              annotations: { iterable: [{ annotation: { type: "SUMMARY", text: "Bridge info" } }] },
+            },
+            {
+              identifier: "sum-new",
+              similarity: 0.5,
+              summary: { id: "sum-new", name: "Bridge Update", created: { readable: "Yesterday", value: "2026-10-02T12:00:00Z" } },
+              annotations: { iterable: [{ annotation: { type: "SUMMARY", text: "Bridge info" } }] },
+            },
           ],
         }),
         { status: 200 }
       );
-    }
-    if (urlStr.includes("/workstream_summary/")) {
-      return new Response(JSON.stringify({ annotations: { indices: { "ann-1": 1 } } }), { status: 200 });
-    }
-    if (urlStr.includes("/annotation/")) {
-      return new Response(JSON.stringify({ type: "SUMMARY", text: "Bridge info" }), { status: 200 });
     }
     return new Response("Not found", { status: 404 });
   };
@@ -292,29 +285,32 @@ test("PiecesClient - extractKeywords filters stopwords, preserves Unicode accent
 });
 
 test("PiecesClient - fetchRelevantWorkstreamEvents correctly matches non-ASCII queries (accented & CJK)", async () => {
-  const mockFetch: typeof fetch = async () => {
-    return new Response(
-      JSON.stringify({
-        iterable: [
-          {
-            id: "evt-accented",
-            readable: "User researched café barista menu designs",
-            updated: { value: "2026-10-03T11:00:00Z" },
-          },
-          {
-            id: "evt-cjk",
-            readable: "TypeScriptの環境設定ドキュメントを更新",
-            updated: { value: "2026-10-03T11:05:00Z" },
-          },
-          {
-            id: "evt-unrelated",
-            readable: "Database schema migration finished",
-            updated: { value: "2026-10-03T11:10:00Z" },
-          },
-        ],
-      }),
-      { status: 200 }
-    );
+  const events = [
+    {
+      id: "evt-accented",
+      readable: "User researched café barista menu designs",
+      updated: { value: "2026-10-03T11:00:00Z" },
+    },
+    {
+      id: "evt-cjk",
+      readable: "TypeScriptの環境設定ドキュメントを更新",
+      updated: { value: "2026-10-03T11:05:00Z" },
+    },
+    {
+      id: "evt-unrelated",
+      readable: "Database schema migration finished",
+      updated: { value: "2026-10-03T11:10:00Z" },
+    },
+  ];
+  const mockFetch: typeof fetch = async (url) => {
+    const urlStr = String(url);
+    if (urlStr.includes("/workstream_events/identifiers")) {
+      return new Response(JSON.stringify({ iterable: events.map((event) => ({ id: event.id })) }), { status: 200 });
+    }
+    if (urlStr.includes("/workstream_events/batch/fetch")) {
+      return new Response(JSON.stringify({ workstreamEvents: { iterable: events } }), { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
   };
 
   const client = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: mockFetch });
@@ -366,19 +362,28 @@ test("PiecesClient - extractExcerpt and event search capture keywords beyond cha
   const fullText = `${prefixPadding} critical hyperdrive malfunction observed in telemetry log ${prefixPadding}`;
   assert.ok(fullText.indexOf("hyperdrive") > 800);
 
-  const mockFetch: typeof fetch = async () => {
-    return new Response(
-      JSON.stringify({
-        iterable: [
-          {
-            id: "evt-long",
-            readable: fullText,
-            updated: { value: "2026-10-03T12:00:00Z" },
+  const mockFetch: typeof fetch = async (url) => {
+    const urlStr = String(url);
+    if (urlStr.includes("/workstream_events/identifiers")) {
+      return new Response(JSON.stringify({ iterable: [{ id: "evt-long" }] }), { status: 200 });
+    }
+    if (urlStr.includes("/workstream_events/batch/fetch")) {
+      return new Response(
+        JSON.stringify({
+          workstreamEvents: {
+            iterable: [
+              {
+                id: "evt-long",
+                readable: fullText,
+                updated: { value: "2026-10-03T12:00:00Z" },
+              },
+            ],
           },
-        ],
-      }),
-      { status: 200 }
-    );
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("Not found", { status: 404 });
   };
 
   const client = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: mockFetch });

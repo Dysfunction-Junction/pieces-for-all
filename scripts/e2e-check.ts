@@ -13,6 +13,7 @@ import { startGatewayServer } from "../src/server.js";
 import { PiecesClient } from "../src/pieces.js";
 import { OpenRouterClient } from "../src/openrouter.js";
 import { loadEnv } from "../src/env.js";
+import { wrapOpenRouter } from "../src/reasoning.js";
 
 loadEnv();
 
@@ -31,6 +32,27 @@ async function runE2E() {
   console.log(`    Healthy: ${piecesHealth.ok}`);
   if (piecesHealth.version) console.log(`    Version: ${piecesHealth.version}`);
 
+  if (piecesHealth.ok) {
+    console.log("    Retrieving a bounded recent-work context (no full-library snapshot)...");
+    const context = await pieces.gatherContext("What have I been working on recently?", {
+      signal: AbortSignal.timeout(25_000),
+    });
+    console.log(`    Retrieval: ${context.retrievalStatus}`);
+    console.log(`    Assets:    ${context.sourcesStatus.assets.status} (${context.sourcesStatus.assets.count})`);
+    console.log(`    Events:    ${context.sourcesStatus.events.status} (${context.sourcesStatus.events.count})`);
+    console.log(`    Summaries: ${context.sourcesStatus.summaries.status} (${context.sourcesStatus.summaries.count})`);
+    if (context.errors?.length) {
+      console.log(`    Retrieval notes: ${context.errors.join(" | ").slice(0, 300)}`);
+    }
+    if (context.retrievalStatus === "failed" || context.retrievalStatus === "offline") {
+      throw new Error(`PiecesOS is healthy but memory retrieval failed (${context.retrievalStatus})`);
+    }
+    if (context.snippets.length === 0) {
+      throw new Error("PiecesOS is healthy but the bounded search returned no memory snippets");
+    }
+    console.log(`    ✓ Retrieved ${context.snippets.length} local memory snippets.`);
+  }
+
   // 2. OpenRouter Probe
   const hasKey = openRouter.hasApiKey();
   console.log(`\n[2] Probing OpenRouter configuration...`);
@@ -43,6 +65,8 @@ async function runE2E() {
     port: 0, // OS assigns random available port
     piecesClient: pieces,
     openRouterClient: openRouter,
+    // This probe always exercises the OpenRouter path. Subscription CLIs are covered by unit tests.
+    reasoningClient: wrapOpenRouter(openRouter),
   });
   console.log(`    Gateway listening at http://${host}:${port}`);
 

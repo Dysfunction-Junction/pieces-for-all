@@ -12,7 +12,7 @@ Following the sunset of Pieces cloud services on September 28, 2026, founder Tsa
 
 **Pieces for All** is a working, local prototype of that exact vision. It acts as a lightweight local gateway (`127.0.0.1:39400`) that:
 1. Keeps **PiecesOS (`127.0.0.1:39300`)** running purely on-device as the personal developer context engine (indexing code snippets, assets, and workstream events).
-2. Routes all LLM reasoning to **OpenRouter** using the user's **own API key** (`OPENROUTER_API_KEY`).
+2. Routes LLM reasoning to **OpenRouter** with your own API key, or to a **Claude, ChatGPT, or Antigravity subscription** you already pay for through the official CLI.
 3. Requires **no Pieces cloud account, no login, and no monthly subscription**.
 
 If PiecesOS is running, queries are grounded in your real local memory with cited sources. If PiecesOS is closed or starting up, the gateway degrades gracefully instead of crashing.
@@ -79,16 +79,41 @@ cd pieces-for-all
 npm install
 ```
 
-### Step 2: Set Your OpenRouter Key
-Create a `.env` file (or set environment variables in your terminal):
+### Step 2: Choose how reasoning is paid for
+
+**Option A — OpenRouter API key** (pay per token):
+
 ```bash
 # Windows PowerShell:
 $env:OPENROUTER_API_KEY="sk-or-v1-your-key-here"
+$env:REASONING_PROVIDER="openrouter"
 
 # Linux / macOS:
 export OPENROUTER_API_KEY="sk-or-v1-your-key-here"
+export REASONING_PROVIDER="openrouter"
 ```
-*(Optional configuration: set `OPENROUTER_MODEL` to your preferred model, `GATEWAY_TOKEN` for bearer token authentication, or `OPENROUTER_ALLOWED_MODELS` to restrict models).*
+
+**Option B — a subscription you already pay for** (no OpenRouter key):
+
+The gateway calls the official CLI you are already signed into. It does not read browser cookies or replay a web session. Claude is started with tools disabled, Codex is read-only, and Antigravity runs in plan mode inside a sandbox.
+
+```bash
+# Claude Pro / Max, after `claude` has been signed in once:
+$env:REASONING_PROVIDER="claude"
+
+# ChatGPT Plus / Pro, after `codex` has been signed in once:
+$env:REASONING_PROVIDER="codex"
+
+# Antigravity, after `agy` has been signed in once:
+$env:REASONING_PROVIDER="antigravity"
+
+# Claude, then Codex, then Antigravity, then the OpenRouter key:
+$env:REASONING_PROVIDER="auto"
+```
+
+*(Optional: `OPENROUTER_MODEL`, `CLAUDE_MODEL`, `CODEX_MODEL`, `ANTIGRAVITY_MODEL`, `GATEWAY_TOKEN`, or `OPENROUTER_ALLOWED_MODELS`.)*
+
+`openrouter` stays the default, so an existing OpenRouter setup keeps working until you set `REASONING_PROVIDER`.
 
 ### Step 3: Run the Gateway
 ```bash
@@ -157,7 +182,7 @@ Example response:
 ```bash
 npm test
 ```
-Runs 47 unit & integration tests covering OpenRouter errors (401, 402, 429, timeouts, cancellation), key privacy, PiecesOS readiness polling, offline fallbacks, DNS-rebinding / Host security, loopback origins, model allowlisting, and grounded response synthesis.
+Runs 60 unit and integration tests covering OpenRouter errors (401, 402, 429, timeouts, cancellation), subscription CLI routing, key privacy, PiecesOS readiness polling, offline fallbacks, DNS-rebinding / Host security, loopback origins, model allowlisting, and grounded response synthesis.
 
 ---
 
@@ -167,7 +192,7 @@ Runs 47 unit & integration tests covering OpenRouter errors (401, 402, 429, time
 |---|---|---|
 | **Local PiecesOS Health & Version** | Verified Locally | Tested against loopback `http://127.0.0.1:39300` probe; degrades gracefully when offline |
 | **Local Asset Search & Hydration** | Unit-tested (Mocked) | Schema-validated against `/assets/search` and `/asset/{id}` formats with fallback to alternative identifiers |
-| **Workstream Event Ingestion** | Unit-tested (Mocked) | Verifies keyword scoring, recency sorting, and snippet extraction |
+| **Workstream Event Ingestion** | Unit-tested (Mocked) | Loads a recent identifier window, then batch-fetches those events. Does not snapshot the full event collection |
 | **OpenRouter Completions API** | Unit-tested (Mocked) | Follows standard OpenAI-compatible chat completions specification |
 | **Error & Quota Handling** | Unit-tested (Mocked) | Clean handling and status mapping for 401 (mapped to 502), 402, 429, and timeouts |
 | **Key Privacy** | Unit-tested (Mocked) | Aggressive sanitization ensures zero credential leakage across logs, health, and error payloads |
@@ -181,7 +206,7 @@ Runs 47 unit & integration tests covering OpenRouter errors (401, 402, 429, time
 
 1. **Upstream PiecesOS `/qgpt/*` Bug:**
    - In PiecesOS 12.5.x and 12.6.x, `/qgpt/question` and `/qgpt/relevance` return HTTP 500 or drop model allocations when cloud account bindings are absent.
-   - *How this gateway solves it:* It completely bypasses `/qgpt/*` for reasoning. It uses PiecesOS strictly for data retrieval (`/assets`, `/assets/search`, `/workstream_events`, `/workstream_summaries`) and executes the reasoning via OpenRouter.
+   - *How this gateway solves it:* It completely bypasses `/qgpt/*` for reasoning. By default it reads a bounded window of recent workstream events (`/workstream_events/identifiers?limit=12`, then batch fetch with `transferables=false`). Full asset search and summary search are off unless `PIECES_DEEP_SEARCH=true`, because those calls keep running inside PiecesOS 12.6.2 after the client times out and can stall or crash `os_server` on a real library. Reasoning goes through OpenRouter.
 2. **Cold-Boot Bind Latency:**
    - When launched, PiecesOS `os_server.exe` takes 20–30 seconds to bind port `39300` without emitting a system readiness signal.
    - *How this gateway handles it:* The gateway includes `pollReadiness()` probing on startup (3 attempts, 500ms intervals). When PiecesOS is still binding, the gateway degrades gracefully instead of hanging or crashing, and reconnects as soon as PiecesOS becomes responsive.
@@ -201,7 +226,7 @@ Runs 47 unit & integration tests covering OpenRouter errors (401, 402, 429, time
 ## 7. Privacy & Data Governance Note
 
 - **Local Memory Privacy:** PiecesOS assets and workstream events remain stored locally in your local Pieces database.
-- **Third-Party Inference Routing:** When you execute a query via `/ask`, the matched local snippets and your question are transmitted to OpenRouter.
+- **Third-Party Inference Routing:** When you execute a query via `/ask`, the matched local snippets and your question are sent to the selected reasoning provider. OpenRouter receives them over its API. `claude`, `codex`, and `agy` send them through the official CLI for the subscription you already pay for.
 - **Model Provider Logging:** Be aware that certain `:free` tier models on OpenRouter may log or train on prompts. For proprietary or sensitive codebases, users should select privacy-first models or paid endpoints with zero-retention policies.
 
 ---
