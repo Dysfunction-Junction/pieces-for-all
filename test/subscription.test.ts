@@ -140,6 +140,12 @@ test("Claude subscription CLI disables tools and keeps the prompt off the comman
     assert.equal(seenArgs.includes("--bare"), false);
     assert.ok(seenArgs.includes("--tools"));
     assert.equal(seenArgs[seenArgs.indexOf("--tools") + 1], "");
+    // token stripping: no user MCP tools / settings / default agent prompt
+    assert.ok(seenArgs.includes("--strict-mcp-config"));
+    assert.equal(seenArgs[seenArgs.indexOf("--mcp-config") + 1], '{"mcpServers":{}}');
+    assert.equal(seenArgs[seenArgs.indexOf("--setting-sources") + 1], "");
+    assert.ok(seenArgs.includes("--system-prompt"));
+    assert.ok(seenArgs.includes("--disable-slash-commands"));
     assert.equal(seenArgs.includes(needle), false);
     assert.match(seenPrompt, new RegExp(needle));
     assert.match(seenPrompt, /Use the notes/);

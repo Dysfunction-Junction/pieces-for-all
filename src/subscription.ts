@@ -293,6 +293,17 @@ export class SubscriptionCliClient {
       "json",
       "--tools",
       "",
+      // Token stripping: without these the CLI loads every user MCP tool, CLAUDE.md,
+      // hooks and the full agent system prompt (~576k input tokens per Ask measured
+      // 2026-10-06; ~600 with them). The grounded system prompt travels on stdin.
+      "--strict-mcp-config",
+      "--mcp-config",
+      '{"mcpServers":{}}',
+      "--setting-sources",
+      "",
+      "--system-prompt",
+      "Answer concisely from the provided context.",
+      "--disable-slash-commands",
       "--no-session-persistence",
       "--permission-prompts",
       "none",
