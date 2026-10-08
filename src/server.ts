@@ -323,9 +323,14 @@ export function createGatewayApp(config: ServerConfig = {}) {
         sendJson(res, 400, { error: "envelope is not addressed to pieces-for-all" }, origin);
         return;
       }
-      if (body.action !== "ping") {
-        sendJson(res, 400, { error: "pieces-for-all accepts ping" }, origin);
+      if (body.action !== "ping" && body.action !== "status") {
+        sendJson(res, 400, { error: "pieces-for-all accepts ping or status" }, origin);
         return;
+      }
+      const result: Record<string, unknown> = { node: "pieces-for-all", host: "lubuntu", action: body.action };
+      if (body.action === "status") {
+        const health = await pieces.checkHealth(800);
+        result.piecesReachable = health.ok;
       }
       sendJson(res, 200, {
         v: 1,
@@ -333,7 +338,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
         from: "pieces-for-all",
         to: body.from,
         ok: true,
-        result: { node: "pieces-for-all", host: "lubuntu", action: "ping" },
+        result,
       }, origin);
       return;
     }

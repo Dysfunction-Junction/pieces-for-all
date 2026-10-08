@@ -759,4 +759,43 @@ test("loopback /mishmash/delegate answers a ping without calling a model", async
   }
 });
 
+test("loopback /mishmash/delegate status reports Pieces reachability without a model", async () => {
+  const calls: string[] = [];
+  const pieces = new PiecesClient({
+    baseUrl: "http://127.0.0.1:1",
+    fetchFn: async (url) => {
+      calls.push(String(url));
+      throw new Error("pieces down");
+    },
+  });
+  const app = createGatewayApp({
+    piecesClient: pieces,
+    openRouterClient: new OpenRouterClient({ apiKey: "" }),
+    gatewayToken: "ask-token",
+  });
+  const srv = createServer(app.handleRequest);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    const res = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/mishmash/delegate",
+      body: {
+        v: 1,
+        id: "0123456789abcdef",
+        from: "pieces-android-companion-seamless",
+        to: "pieces-for-all",
+        capability: "memory",
+        action: "status",
+        payload: {},
+      },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.ok, true);
+    assert.equal(res.body.result.piecesReachable, false);
+    assert.ok(calls.some((url) => url.includes("/.well-known/health")));
+  } finally {
+    srv.close();
+  }
+});
+
 
