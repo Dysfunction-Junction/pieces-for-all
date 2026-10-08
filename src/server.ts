@@ -196,6 +196,24 @@ function missingReasoningPayload(reasoning: ReasoningClient): { error: string; c
   };
 }
 
+function readCappedBody(req: IncomingMessage, limit: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error("delegate body too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", () => reject(new Error("body stream failed")));
+  });
+}
+
 function readyMessage(piecesOk: boolean, piecesBaseUrl: string, reasoning: ReasoningClient): string {
   if (!piecesOk) {
     return "PiecesOS is offline on " + piecesBaseUrl + ". Start os_server.exe for local memory context.";
@@ -248,8 +266,13 @@ export function createGatewayApp(config: ServerConfig = {}) {
       return;
     }
 
-    // 4. Token Authentication Check (if configured)
-    if (gatewayToken && gatewayToken.trim().length > 0) {
+    // 4. Token Authentication Check (if configured). Loopback delegation from
+    // the Lubuntu gateway is already authenticated at that front door.
+    const remoteAddr = req.socket.remoteAddress ?? "";
+    const loopbackDelegate = req.method === "POST"
+      && (req.url ?? "").split("?")[0] === "/mishmash/delegate"
+      && (remoteAddr === "127.0.0.1" || remoteAddr === "::1" || remoteAddr === "::ffff:127.0.0.1");
+    if (gatewayToken && gatewayToken.trim().length > 0 && !loopbackDelegate) {
       const authHeader = req.headers.authorization;
       const customToken = req.headers["x-gateway-token"];
       const providedToken = authHeader?.startsWith("Bearer ")
@@ -274,6 +297,46 @@ export function createGatewayApp(config: ServerConfig = {}) {
 
     const pathname = parsedUrl.pathname;
     const method = req.method;
+    const remote = req.socket.remoteAddress ?? "";
+    const fromLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+
+    if (method === "POST" && pathname === "/mishmash/delegate") {
+      if (!fromLoopback) {
+        sendJson(res, 403, { error: "delegate is only accepted from this PC" }, origin);
+        return;
+      }
+      let raw = "";
+      try {
+        raw = await readCappedBody(req, 64 * 1024);
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : "bad body" }, origin);
+        return;
+      }
+      let body: Record<string, unknown> = {};
+      try {
+        body = raw ? JSON.parse(raw) as Record<string, unknown> : {};
+      } catch {
+        sendJson(res, 400, { error: "invalid JSON" }, origin);
+        return;
+      }
+      if (body.to !== "pieces-for-all" || body.v !== 1) {
+        sendJson(res, 400, { error: "envelope is not addressed to pieces-for-all" }, origin);
+        return;
+      }
+      if (body.action !== "ping") {
+        sendJson(res, 400, { error: "pieces-for-all accepts ping" }, origin);
+        return;
+      }
+      sendJson(res, 200, {
+        v: 1,
+        inReplyTo: body.id,
+        from: "pieces-for-all",
+        to: body.from,
+        ok: true,
+        result: { node: "pieces-for-all", host: "lubuntu", action: "ping" },
+      }, origin);
+      return;
+    }
 
     // GET /health
     if (method === "GET" && (pathname === "/health" || pathname === "/")) {

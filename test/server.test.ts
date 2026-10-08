@@ -723,4 +723,40 @@ test("Server /ask - reports a missing subscription login instead of demanding an
   }
 });
 
+test("loopback /mishmash/delegate answers a ping without calling a model", async () => {
+  const pieces = new PiecesClient({
+    baseUrl: "http://127.0.0.1:1",
+    fetchFn: async () => {
+      throw new Error("pieces should not be called");
+    },
+  });
+  const app = createGatewayApp({
+    piecesClient: pieces,
+    openRouterClient: new OpenRouterClient({ apiKey: "" }),
+    gatewayToken: "ask-token",
+  });
+  const srv = createServer(app.handleRequest);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    const res = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/mishmash/delegate",
+      body: {
+        v: 1,
+        id: "0123456789abcdef",
+        from: "pieces-android-companion-seamless",
+        to: "pieces-for-all",
+        capability: "memory",
+        action: "ping",
+        payload: {},
+      },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.ok, true);
+    assert.equal(res.body.result.node, "pieces-for-all");
+  } finally {
+    srv.close();
+  }
+});
+
 
