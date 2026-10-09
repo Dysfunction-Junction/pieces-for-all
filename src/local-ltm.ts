@@ -1,4 +1,4 @@
-import { readFile, appendFile, mkdir } from "node:fs/promises";
+import { readFile, appendFile, mkdir, open } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -55,15 +55,42 @@ export class LocalLTM {
     source?: string;
     tags?: string[];
   }): Promise<MemoryEntry> {
+    if (!entry.title || !entry.title.trim()) {
+      throw new Error("title is required");
+    }
+
+    const rawTags = Array.isArray(entry.tags)
+      ? entry.tags
+          .filter((t): t is string => typeof t === "string")
+          .map((t) => t.trim().slice(0, 64))
+          .filter((t) => t.length > 0)
+          .slice(0, 16)
+      : undefined;
+
     const memory: MemoryEntry = {
-      title: entry.title.trim(),
-      body: entry.body.trim(),
+      title: entry.title.trim().slice(0, 512),
+      body: entry.body.trim().slice(0, 65536),
       createdAt: new Date().toISOString(),
-      source: entry.source ?? "unknown",
-      tags: entry.tags,
+      source: entry.source ? entry.source.trim().slice(0, 128) : "unknown",
+      ...(rawTags && rawTags.length > 0 ? { tags: rawTags } : {}),
     };
     await mkdir(dirname(this.filePath), { recursive: true });
-    await appendFile(this.filePath, JSON.stringify(memory) + "\n", "utf8");
+
+    const fh = await open(this.filePath, "a+");
+    try {
+      const { size } = await fh.stat();
+      let prefix = "";
+      if (size > 0) {
+        const b = Buffer.alloc(1);
+        await fh.read(b, 0, 1, size - 1);
+        if (b[0] !== 0x0a) {
+          prefix = "\n";
+        }
+      }
+      await fh.appendFile(prefix + JSON.stringify(memory) + "\n", "utf8");
+    } finally {
+      await fh.close();
+    }
     return memory;
   }
 
@@ -77,8 +104,33 @@ export class LocalLTM {
     for (const line of lines) {
       try {
         const item = JSON.parse(line);
-        if (item && typeof item === "object" && typeof item.title === "string") {
-          results.push(item);
+        if (
+          item &&
+          typeof item === "object" &&
+          !Array.isArray(item) &&
+          typeof item.title === "string" &&
+          item.title.trim().length > 0 &&
+          typeof item.body === "string"
+        ) {
+          const tags = Array.isArray(item.tags)
+            ? (item.tags as unknown[])
+                .filter((t: unknown): t is string => typeof t === "string")
+                .map((t: string) => t.trim().slice(0, 64))
+                .filter((t: string) => t.length > 0)
+                .slice(0, 16)
+            : undefined;
+          const createdAtStr = typeof item.createdAt === "string" ? item.createdAt : "";
+          const ts = Date.parse(createdAtStr);
+          const clampedTs = Number.isNaN(ts) ? 0 : Math.min(ts, Date.now());
+          const normalizedCreatedAt = new Date(clampedTs).toISOString();
+          const cleanEntry: MemoryEntry = {
+            title: item.title.trim().slice(0, 512),
+            body: item.body.trim().slice(0, 65536),
+            createdAt: normalizedCreatedAt,
+            source: typeof item.source === "string" && item.source.trim() ? item.source.trim().slice(0, 128) : "unknown",
+            ...(tags && tags.length > 0 ? { tags } : {}),
+          };
+          results.push(cleanEntry);
         }
       } catch {
         // Skip malformed lines
