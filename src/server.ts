@@ -30,6 +30,7 @@ import {
   parseDistilledMemories,
   RECENT_CAPTURE_QUERY,
 } from "./memories.js";
+import { localLTM } from "./local-ltm.js";
 
 function safeCompareTokens(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
@@ -323,14 +324,71 @@ export function createGatewayApp(config: ServerConfig = {}) {
         sendJson(res, 400, { error: "envelope is not addressed to pieces-for-all" }, origin);
         return;
       }
-      if (body.action !== "ping" && body.action !== "status") {
-        sendJson(res, 400, { error: "pieces-for-all accepts ping or status" }, origin);
+      if (body.action !== "ping" && body.action !== "status" && body.action !== "memory") {
+        sendJson(res, 400, { error: "pieces-for-all accepts ping, status, or memory" }, origin);
         return;
       }
       const result: Record<string, unknown> = { node: "pieces-for-all", host: "lubuntu", action: body.action };
       if (body.action === "status") {
         const health = await pieces.checkHealth(800);
         result.piecesReachable = health.ok;
+      }
+      if (body.action === "memory") {
+        const payload = (body.payload && typeof body.payload === "object" ? body.payload : {}) as Record<string, unknown>;
+        const subAction = typeof payload.action === "string" ? payload.action.toLowerCase() : "search";
+
+        if (subAction === "add") {
+          const allowedCallers = new Set([
+            "pieces-android-companion-seamless",
+            "autonomous-triad",
+            "agent-mesh-mcp",
+            "hermes-api",
+            "pattern-analyzer",
+            "registry-app",
+          ]);
+          const caller = typeof body.from === "string" ? body.from : "";
+          if (!allowedCallers.has(caller)) {
+            sendJson(res, 403, { error: `caller '${caller}' is not authorized to write to memory` }, origin);
+            return;
+          }
+
+          const title = typeof payload.title === "string" ? payload.title.trim() : "";
+          const bodyText = typeof payload.body === "string" ? payload.body.trim() : "";
+          if (!title || !bodyText || title.length > 200 || bodyText.length > 8000) {
+            sendJson(res, 400, { error: "memory.add requires non-empty title (<=200 chars) and body (<=8000 chars)" }, origin);
+            return;
+          }
+
+          const tags = Array.isArray(payload.tags)
+            ? payload.tags.filter((t): t is string => typeof t === "string" && t.length <= 50).slice(0, 20)
+            : undefined;
+
+          const added = await localLTM.addMemory({
+            title,
+            body: bodyText,
+            source: caller,
+            tags,
+          });
+          result.memory = added;
+          result.status = "added";
+        } else if (subAction === "search") {
+          const query = typeof payload.query === "string" ? payload.query.trim() : "";
+          if (!query || query.length > 500) {
+            sendJson(res, 400, { error: "memory.search requires non-empty query (<=500 chars)" }, origin);
+            return;
+          }
+          const rawLimit = payload.limit;
+          const limit = typeof rawLimit === "number" && Number.isInteger(rawLimit)
+            ? Math.min(Math.max(rawLimit, 1), 50)
+            : 5;
+          const matches = await localLTM.searchMemories(query, limit);
+          result.matches = matches;
+          result.query = query;
+          result.status = "searched";
+        } else {
+          sendJson(res, 400, { error: "memory action must be 'add' or 'search'" }, origin);
+          return;
+        }
       }
       sendJson(res, 200, {
         v: 1,

@@ -19,6 +19,7 @@ const testFiles = [
   join(__dirname, "pieces.test.ts"),
   join(__dirname, "memories.test.ts"),
   join(__dirname, "server.test.ts"),
+  join(__dirname, "local-ltm.test.ts"),
 ];
 
 const testStream = run({

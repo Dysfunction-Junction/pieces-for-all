@@ -798,4 +798,133 @@ test("loopback /mishmash/delegate status reports Pieces reachability without a m
   }
 });
 
+test("loopback /mishmash/delegate memory stores and searches local LTM without cloud egress", async () => {
+  const pieces = new PiecesClient({ baseUrl: "http://127.0.0.1:39300" });
+  const app = createGatewayApp({
+    piecesClient: pieces,
+    openRouterClient: new OpenRouterClient({ apiKey: "" }),
+  });
+  const srv = createServer(app.handleRequest);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    // 1. Add memory
+    const addRes = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/mishmash/delegate",
+      body: {
+        v: 1,
+        id: "mem-add-1",
+        from: "pieces-android-companion-seamless",
+        to: "pieces-for-all",
+        capability: "memory",
+        action: "memory",
+        payload: {
+          action: "add",
+          title: "Sovereign Exocortex Memory",
+          body: "Zero token rent local long-term memory store",
+          tags: ["exocortex", "sovereign"],
+        },
+      },
+    });
+    assert.equal(addRes.status, 200);
+    assert.equal(addRes.body.ok, true);
+    assert.equal(addRes.body.result.status, "added");
+    assert.equal(addRes.body.result.memory.title, "Sovereign Exocortex Memory");
+
+    // 2. Search memory
+    const searchRes = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/mishmash/delegate",
+      body: {
+        v: 1,
+        id: "mem-search-1",
+        from: "pieces-android-companion-seamless",
+        to: "pieces-for-all",
+        capability: "memory",
+        action: "memory",
+        payload: {
+          action: "search",
+          query: "sovereign exocortex rent",
+          limit: 3,
+        },
+      },
+    });
+    assert.equal(searchRes.status, 200);
+    assert.equal(searchRes.body.ok, true);
+    assert.equal(searchRes.body.result.status, "searched");
+    assert.ok(Array.isArray(searchRes.body.result.matches));
+    assert.ok(searchRes.body.result.matches.length >= 1);
+    assert.equal(searchRes.body.result.matches[0].title, "Sovereign Exocortex Memory");
+    assert.ok(searchRes.body.result.matches[0].score > 0);
+
+    // 3. Negative tests: invalid title/body returns 400
+    const badAdd = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/mishmash/delegate",
+      body: {
+        v: 1,
+        id: "mem-bad-1",
+        from: "pieces-android-companion-seamless",
+        to: "pieces-for-all",
+        capability: "memory",
+        action: "memory",
+        payload: { action: "add", title: "" },
+      },
+    });
+    assert.equal(badAdd.status, 400);
+
+    // 4. Negative tests: unauthorized from returns 403
+    const unauthAdd = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/mishmash/delegate",
+      body: {
+        v: 1,
+        id: "mem-unauth-1",
+        from: "evil-script",
+        to: "pieces-for-all",
+        capability: "memory",
+        action: "memory",
+        payload: { action: "add", title: "hack", body: "payload" },
+      },
+    });
+    assert.equal(unauthAdd.status, 403);
+
+    // 5. Negative tests: empty search query returns 400
+    const emptySearch = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/mishmash/delegate",
+      body: {
+        v: 1,
+        id: "mem-bad-search-1",
+        from: "pieces-android-companion-seamless",
+        to: "pieces-for-all",
+        capability: "memory",
+        action: "memory",
+        payload: { action: "search", query: "" },
+      },
+    });
+    assert.equal(emptySearch.status, 400);
+
+    // 6. Negative tests: unknown sub-action returns 400
+    const badAction = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/mishmash/delegate",
+      body: {
+        v: 1,
+        id: "mem-bad-act-1",
+        from: "pieces-android-companion-seamless",
+        to: "pieces-for-all",
+        capability: "memory",
+        action: "memory",
+        payload: { action: "drop_all" },
+      },
+    });
+    assert.equal(badAction.status, 400);
+  } finally {
+    srv.close();
+  }
+});
+
+
+
 
