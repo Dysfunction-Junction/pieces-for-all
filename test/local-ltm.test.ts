@@ -12,12 +12,12 @@ test("LocalLTM offline memory storage and retrieval", async (t) => {
   try {
     await t.test("adds memories to local storage with provenance", async () => {
       const mem1 = await ltm.addMemory({
-        title: "Android Shizuku Purge",
-        body: "Stripped Shizuku elevation in favor of native AccessibilityService.",
+        title: "Android Native Architecture",
+        body: "Native AccessibilityService and NotificationListener with on-device Gemini Nano.",
         source: "pieces-android-companion-seamless",
         tags: ["android", "security"],
       });
-      assert.equal(mem1.title, "Android Shizuku Purge");
+      assert.equal(mem1.title, "Android Native Architecture");
       assert.equal(mem1.source, "pieces-android-companion-seamless");
 
       const mem2 = await ltm.addMemory({
@@ -33,7 +33,7 @@ test("LocalLTM offline memory storage and retrieval", async (t) => {
     await t.test("searches memories by keyword token overlap with zero cloud calls", async () => {
       const hits = await ltm.searchMemories("accessibility android", 5);
       assert.ok(hits.length >= 1);
-      assert.equal(hits[0].title, "Android Shizuku Purge");
+      assert.equal(hits[0].title, "Android Native Architecture");
       assert.ok(hits[0].score > 0);
       assert.equal(hits[0].untrusted, true);
 

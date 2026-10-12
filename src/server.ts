@@ -284,7 +284,8 @@ export function createGatewayApp(config: ServerConfig = {}) {
     const remoteAddr = req.socket.remoteAddress ?? "";
     const loopbackDelegate = req.method === "POST"
       && (req.url ?? "").split("?")[0] === "/mishmash/delegate"
-      && (remoteAddr === "127.0.0.1" || remoteAddr === "::1" || remoteAddr === "::ffff:127.0.0.1");
+      && (remoteAddr === "127.0.0.1" || remoteAddr === "::1" || remoteAddr === "::ffff:127.0.0.1")
+      && isTrustedDelegateRequest(req.headers, req.socket.localPort);
     if (gatewayToken && gatewayToken.trim().length > 0 && !loopbackDelegate) {
       const authHeader = req.headers.authorization;
       const customToken = req.headers["x-gateway-token"];
@@ -318,6 +319,10 @@ export function createGatewayApp(config: ServerConfig = {}) {
         sendJson(res, 403, { error: "delegate is only accepted from this PC" }, origin);
         return;
       }
+      if (!isTrustedDelegateRequest(req.headers, req.socket.localPort)) {
+        sendJson(res, 403, { error: "delegate rejects browser-origin or rebound-host requests" }, origin);
+        return;
+      }
       let raw = "";
       try {
         raw = await readCappedBody(req, 64 * 1024);
@@ -330,6 +335,11 @@ export function createGatewayApp(config: ServerConfig = {}) {
         body = raw ? JSON.parse(raw) as Record<string, unknown> : {};
       } catch {
         sendJson(res, 400, { error: "invalid JSON" }, origin);
+        return;
+      }
+      // "null", numbers, strings and arrays parse fine but would throw on body.to below.
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        sendJson(res, 400, { error: "envelope must be a JSON object" }, origin);
         return;
       }
       if (body.to !== "pieces-for-all" || body.v !== 1) {
@@ -396,7 +406,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
           const archive = getArchive();
           // Local and archive searches run together; the archive can only add time up to its own timeout.
           const [matches, archived] = await Promise.all([
-            localLTM.searchMemories(query, limit),
+            localLTM.searchMemoriesHybrid(query, limit),
             archive ? archive.search(query, limit) : Promise.resolve(null),
           ]);
           result.matches = matches;
@@ -555,7 +565,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
           typeof requestedModel !== "string" ||
           requestedModel.trim().length === 0 ||
           requestedModel.length > MAX_MODEL_NAME_LENGTH ||
-          !/^[a-zA-Z0-9_\-\.\/:]+$/.test(requestedModel.trim())
+          !/^[a-zA-Z0-9_][a-zA-Z0-9_\-\.\/:]*$/.test(requestedModel.trim())
         ) {
           sendJson(res, 400, { error: "Field 'model' must be a valid model identifier string" }, origin);
           return;
@@ -740,6 +750,21 @@ export function createGatewayApp(config: ServerConfig = {}) {
   return { handleRequest, pieces, openRouter, reasoning };
 }
 
+/**
+ * /mishmash/delegate skips the gateway token for loopback callers, so a loopback peer alone must not be
+ * enough: a web page in the user's browser can POST here (Origin set) and a DNS-rebound hostname also
+ * arrives from a loopback peer (Host is the attacker's name).
+ */
+export function isTrustedDelegateRequest(headers: IncomingMessage["headers"], port: number | undefined): boolean {
+  if (headers.origin !== undefined) return false;
+  if (port === undefined) return false;
+  const host = headers.host;
+  return (
+    typeof host === "string" &&
+    [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`].includes(host.toLowerCase())
+  );
+}
+
 export function startGatewayServer(config: ServerConfig = {}): Promise<{ server: Server; port: number; host: string }> {
   const parsedPort = process.env.PORT ? parseInt(process.env.PORT, 10) : NaN;
   const port = config.port ?? (!Number.isNaN(parsedPort) ? parsedPort : DEFAULT_PORT);
@@ -790,6 +815,8 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
           if (isReady) {
             pieces.checkHealth(1500).then((health) => {
               console.log(`[pieces-for-all] PiecesOS detected online at ${pieces.getBaseUrl()} (version: ${health.version ?? "unknown"})`);
+            }).catch((err) => {
+              console.warn(`[pieces-for-all] PiecesOS health check failed: ${err instanceof Error ? err.message : err}`);
             });
           } else {
             console.log(`[pieces-for-all] Notice: PiecesOS not detected at ${pieces.getBaseUrl()}. Gateway will operate in offline/degraded mode.`);
