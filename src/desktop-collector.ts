@@ -60,6 +60,8 @@ export class DesktopCollector {
   private lastCapturedAt: string | null = null;
   private totalEventsIngested = 0;
   private lastEvent: DesktopEvent | null = null;
+  private registeredWindowIds = new Map<string, string>();
+  private winInflight = new Map<string, Promise<string | null>>();
 
   constructor(options: DesktopCollectorOptions = {}) {
     this.piecesBaseUrl = options.piecesBaseUrl ?? "http://127.0.0.1:39300";
@@ -239,6 +241,79 @@ export class DesktopCollector {
   }
 
   /**
+   * Registers active foreground window with Workstream Pattern Engine and increments score
+   */
+  public async trackWindowInPatternEngine(windowTitle: string): Promise<string | null> {
+    const cleanTitle = windowTitle?.trim();
+    if (!cleanTitle) return null;
+
+    let windowId = this.registeredWindowIds.get(cleanTitle);
+    if (windowId) {
+      // LRU refresh recency
+      this.registeredWindowIds.delete(cleanTitle);
+      this.registeredWindowIds.set(cleanTitle, windowId);
+    } else {
+      let inflight = this.winInflight.get(cleanTitle);
+      if (!inflight) {
+        inflight = (async () => {
+          try {
+            const createRes = await this.fetchFn(
+              `${this.piecesBaseUrl}/workstream_pattern_engine/source_windows/create`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+                  name: cleanTitle,
+                }),
+                signal: AbortSignal.timeout(3000),
+              }
+            );
+            if (createRes.ok) {
+              const data = (await createRes.json()) as any;
+              const id = data?.id;
+              if (id) {
+                if (this.registeredWindowIds.size >= 500) {
+                  const firstKey = this.registeredWindowIds.keys().next().value;
+                  if (firstKey) this.registeredWindowIds.delete(firstKey);
+                }
+                this.registeredWindowIds.set(cleanTitle, id);
+                return id;
+              }
+            }
+          } catch {
+            // Non-fatal: WPE creation error or timeout
+          } finally {
+            this.winInflight.delete(cleanTitle);
+          }
+          return null;
+        })();
+        this.winInflight.set(cleanTitle, inflight);
+      }
+      windowId = (await inflight) ?? undefined;
+    }
+
+    if (windowId) {
+      try {
+        await this.fetchFn(
+          `${this.piecesBaseUrl}/workstream_pattern_engine/source_window/${encodeURIComponent(windowId)}/scores/increment`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+            }),
+            signal: AbortSignal.timeout(3000),
+          }
+        );
+      } catch {
+        // Non-fatal: Score increment error
+      }
+    }
+    return windowId ?? null;
+  }
+
+  /**
    * Seed a workstream event directly into PiecesOS, local usage log, and LocalLTM
    */
   public async ingestDesktopEvent(event: DesktopEvent): Promise<boolean> {
@@ -248,17 +323,49 @@ export class DesktopCollector {
     try {
       const application = await this.getApplication();
       if (application) {
-        // Workstream event
+        // 1a. Workstream Pattern Engine: track active window title (bounded timeout, non-blocking for events)
+        if (event.activeWindow?.title) {
+          this.trackWindowInPatternEngine(event.activeWindow.title).catch((wpeErr) => {
+            console.warn("[DesktopCollector] WPE track window warning:", wpeErr);
+          });
+        }
+
+        // 1b. Workstream event
         try {
-          const res = await this.fetchFn(`${this.piecesBaseUrl}/workstream_events/create`, {
+          const safeTitle = Array.from(event.activeWindow?.title || event.readable).slice(0, 120).join("");
+          const wsPayload: any = {
+            schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+            application,
+            trigger: { checkIn: true },
+            readable: event.readable,
+            created: { value: event.timestamp },
+            windowTitle: safeTitle,
+          };
+          let res = await this.fetchFn(`${this.piecesBaseUrl}/workstream_events/create`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
+            body: JSON.stringify(wsPayload),
+          });
+          // Fall back if strict PiecesOS returns 400 (unrecognized schema/created fields) or 404
+          if (!res.ok && (res.status === 400 || res.status === 404)) {
+            const flatPayload = {
               application,
               trigger: { checkIn: true },
               readable: event.readable,
-            }),
-          });
+            };
+            res = await this.fetchFn(`${this.piecesBaseUrl}/workstream_events/create`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(flatPayload),
+            });
+            if (!res.ok && res.status === 404) {
+              res = await this.fetchFn(`${this.piecesBaseUrl}/workstream/events/create`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(flatPayload),
+              });
+            }
+          }
           if (res.ok) seededPieces = true;
         } catch (wsErr) {
           console.warn("[DesktopCollector] Workstream event ingest warning:", wsErr);

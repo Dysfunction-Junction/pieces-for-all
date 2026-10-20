@@ -1443,3 +1443,58 @@ test("Server /user/token/metadata and /entities - fast authentication endpoints 
     srv.close();
   }
 });
+
+test("Server /workstream/summaries and /workstream/events - dual routing, schema integrity, and fallback", async () => {
+  const app = createGatewayApp({});
+  const srv = createServer(app.handleRequest);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    // 1. GET /workstream/summaries
+    const sumSlashRes = await makeLocalRequest(srv, {
+      method: "GET",
+      path: "/workstream/summaries",
+    });
+    assert.equal(sumSlashRes.status, 200);
+    assert.equal(sumSlashRes.body.schema.migration, 24);
+    assert.equal(sumSlashRes.body.schema.semantic, "MAJOR_0_MINOR_0_PATCH_1");
+    assert.ok(Array.isArray(sumSlashRes.body.iterable));
+    assert.ok(typeof sumSlashRes.body.indices === "object");
+    assert.ok(typeof sumSlashRes.body.score === "object");
+
+    // 2. GET /workstream_summaries alias
+    const sumUnderscoreRes = await makeLocalRequest(srv, {
+      method: "GET",
+      path: "/workstream_summaries",
+    });
+    assert.equal(sumUnderscoreRes.status, 200);
+    assert.equal(sumUnderscoreRes.body.schema.migration, 24);
+    assert.equal(sumUnderscoreRes.body.schema.semantic, "MAJOR_0_MINOR_0_PATCH_1");
+    assert.ok(Array.isArray(sumUnderscoreRes.body.iterable));
+    assert.ok(typeof sumUnderscoreRes.body.indices === "object");
+
+    // 3. GET /workstream/events
+    const evtSlashRes = await makeLocalRequest(srv, {
+      method: "GET",
+      path: "/workstream/events",
+    });
+    assert.equal(evtSlashRes.status, 200);
+    assert.equal(evtSlashRes.body.schema.migration, 24);
+    assert.equal(evtSlashRes.body.schema.semantic, "MAJOR_0_MINOR_0_PATCH_1");
+    assert.ok(Array.isArray(evtSlashRes.body.iterable));
+    assert.ok(typeof evtSlashRes.body.indices === "object");
+    assert.ok(typeof evtSlashRes.body.score === "object");
+
+    // 4. GET /workstream_events alias
+    const evtUnderscoreRes = await makeLocalRequest(srv, {
+      method: "GET",
+      path: "/workstream_events",
+    });
+    assert.equal(evtUnderscoreRes.status, 200);
+    assert.equal(evtUnderscoreRes.body.schema.migration, 24);
+    assert.equal(evtUnderscoreRes.body.schema.semantic, "MAJOR_0_MINOR_0_PATCH_1");
+    assert.ok(Array.isArray(evtUnderscoreRes.body.iterable));
+    assert.ok(typeof evtUnderscoreRes.body.indices === "object");
+  } finally {
+    srv.close();
+  }
+});

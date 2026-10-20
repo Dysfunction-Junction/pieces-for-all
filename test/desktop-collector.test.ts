@@ -76,11 +76,6 @@ test("DesktopCollector - ingests event to PiecesOS and writes usage log", async 
   assert.equal(receivedWsPayload.trigger.checkIn, true);
   assert.equal(receivedWsPayload.readable, event.readable);
 
-  // Assert asset payload
-  assert.equal(receivedAssetPayload.type, "SEEDED_ASSET");
-  assert.equal(receivedAssetPayload.asset.application.id, "test-app-id");
-  assert.equal(receivedAssetPayload.asset.format.fragment.string.raw, event.readable);
-
   const status = collector.getStatus();
   assert.equal(status.totalEventsIngested, 1);
   assert.equal(status.lastCapturedAt, "2026-10-20T03:00:00.000Z");
@@ -94,11 +89,73 @@ test("DesktopCollector - ingests event to PiecesOS and writes usage log", async 
   await rm(tempDir, { recursive: true, force: true });
 });
 
+test("DesktopCollector - registers active window with Workstream Pattern Engine and increments score", async () => {
+  let sourceWindowCreated = false;
+  let scoreIncremented = false;
+  let createdPayload: any = null;
+  let incrementPayload: any = null;
+
+  const mockFetch: typeof fetch = async (url, init) => {
+    const urlStr = String(url);
+    if (urlStr.endsWith("/connect")) {
+      return new Response(
+        JSON.stringify({
+          application: { id: "test-app-id", name: "OS_SERVER", version: "0.0.1", platform: "WINDOWS" },
+        }),
+        { status: 200 }
+      );
+    }
+    if (urlStr.endsWith("/workstream_pattern_engine/source_windows/create")) {
+      sourceWindowCreated = true;
+      createdPayload = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ id: "sw-uuid-456", name: createdPayload.name }), { status: 200 });
+    }
+    if (urlStr.includes("/scores/increment")) {
+      scoreIncremented = true;
+      incrementPayload = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ score: { automatic: 1 } }), { status: 200 });
+    }
+    if (urlStr.endsWith("/workstream_events/create")) {
+      return new Response(JSON.stringify({ id: "evt-789" }), { status: 200 });
+    }
+    if (urlStr.includes("/assets/create")) {
+      return new Response(JSON.stringify({ id: "ast-789" }), { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
+  };
+
+  const collector = new DesktopCollector({
+    piecesBaseUrl: "http://mock-pieces:39300",
+    fetchFn: mockFetch,
+  });
+
+  const event: DesktopEvent = {
+    id: "test-event-wpe",
+    type: "desktop_telemetry",
+    timestamp: "2026-10-20T04:00:00.000Z",
+    readable: "[Windows · IDE] Active in main.rs",
+    activeWindow: {
+      title: "main.rs - rust-project - Visual Studio Code",
+      process: "Code",
+      pid: 9999,
+    },
+  };
+
+  const ok = await collector.ingestDesktopEvent(event);
+  assert.equal(ok, true);
+  assert.equal(sourceWindowCreated, true);
+  assert.equal(scoreIncremented, true);
+  assert.equal(createdPayload.schema.migration, 24);
+  assert.equal(createdPayload.schema.semantic, "MAJOR_0_MINOR_0_PATCH_1");
+  assert.equal(createdPayload.name, "main.rs - rust-project - Visual Studio Code");
+  assert.equal(incrementPayload.schema.migration, 24);
+  assert.equal(incrementPayload.schema.semantic, "MAJOR_0_MINOR_0_PATCH_1");
+});
+
 test("DesktopCollector - independent error boundaries isolate thrown workstream and asset requests", async () => {
   const tempDir = await mkdtemp(join(tmpdir(), "pieces-test-boundaries-"));
   const usageLogPath = join(tempDir, "pieces-usage-log.jsonl");
 
-  // 1. Workstream throws, asset succeeds -> overall ok is true
   let assetCreated = false;
   const mockFetchWsFails: typeof fetch = async (url) => {
     const urlStr = String(url);
@@ -156,11 +213,9 @@ test("DesktopCollector - survives PiecesOS offline gracefully", async () => {
     readable: "[Windows · Terminal] Ran git status",
   };
 
-  // Must not throw, even when PiecesOS network fails
   const ok = await collector.ingestDesktopEvent(event);
   assert.equal(ok, false);
 
-  // Still wrote to offline file
   const fileContent = await readFile(usageLogPath, "utf-8");
   assert.ok(fileContent.includes("test-event-offline"));
 

@@ -549,6 +549,57 @@ export function buildConnectedContext(incoming?: any): any {
   };
 }
 
+export const WORKSTREAM_SCHEMA = { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" } as const;
+
+export function normalizeWorkstreamEnvelope(payload: any): any {
+  if (!payload || typeof payload !== "object") return payload;
+  const defaultScore = {
+    schema: WORKSTREAM_SCHEMA,
+    automatic: 0,
+    manual: 0,
+    searched: 0,
+    update: 0,
+  };
+  const rawIterable = Array.isArray(payload.iterable) ? payload.iterable : [];
+  const getTimestamp = (x: any): number => {
+    const t = Date.parse(x?.created?.value ?? x?.updated?.value ?? "");
+    return Number.isFinite(t) ? t : 0;
+  };
+  // Stable chronological sort by ISO timestamp
+  const sorted = rawIterable
+    .map((item: any, idx: number) => [item, idx] as [any, number])
+    .sort((a: [any, number], b: [any, number]) => getTimestamp(a[0]) - getTimestamp(b[0]) || a[1] - b[1])
+    .map((p: [any, number]) => p[0]);
+
+  // Indices MUST strictly match the new sorted order
+  const indices: Record<string, number> = {};
+  sorted.forEach((item: any, idx: number) => {
+    if (item && item.id) indices[item.id] = idx;
+  });
+
+  return {
+    schema: payload.schema || WORKSTREAM_SCHEMA,
+    iterable: sorted,
+    indices,
+    score: payload.score || defaultScore,
+  };
+}
+
+export function buildEmptyWorkstreamEnvelope(): any {
+  return {
+    schema: WORKSTREAM_SCHEMA,
+    iterable: [],
+    indices: {},
+    score: {
+      schema: WORKSTREAM_SCHEMA,
+      automatic: 0,
+      manual: 0,
+      searched: 0,
+      update: 0,
+    },
+  };
+}
+
 export function getAuthoritativeModelInventory(activeModelId: string = "4bf2fb57-da0a-4905-90ab-66c9bcf389a1") {
   const schema = { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" };
   const efficientModelId = "4bf2fb57-da0a-4905-90ab-66c9bcf389a1"; // Gemini-2.5 Flash Chat Model
@@ -1660,15 +1711,84 @@ export function createGatewayApp(config: ServerConfig = {}) {
       return;
     }
 
-    // Workstream summaries (Large payload timeout extension for Couchbase Lite I/O)
-    if (pathname.startsWith("/workstream_summaries") || pathname.startsWith("/workstream_summary")) {
+    // Workstream Summaries (GET /workstream/summaries & GET /workstream_summaries)
+    if (method === "GET" && (pathname === "/workstream/summaries" || pathname === "/workstream_summaries")) {
+      const targetPath = `/workstream_summaries${parsedUrl.search}`;
       proxyPass(
         req,
         res,
-        `${pieces.getBaseUrl()}${parsedUrl.pathname}${parsedUrl.search}`,
+        `${pieces.getBaseUrl()}${targetPath}`,
+        normalizeWorkstreamEnvelope,
+        buildEmptyWorkstreamEnvelope,
+        15000
+      );
+      return;
+    }
+
+    // Workstream Events (GET /workstream/events & GET /workstream_events)
+    if (method === "GET" && (pathname === "/workstream/events" || pathname === "/workstream_events")) {
+      const targetPath = `/workstream_events${parsedUrl.search}`;
+      proxyPass(
+        req,
+        res,
+        `${pieces.getBaseUrl()}${targetPath}`,
+        normalizeWorkstreamEnvelope,
+        buildEmptyWorkstreamEnvelope,
+        15000
+      );
+      return;
+    }
+
+    // Workstream Event Creation (POST /workstream/events/create & POST /workstream_events/create)
+    if (method === "POST" && (pathname === "/workstream/events/create" || pathname === "/workstream_events/create")) {
+      proxyPass(
+        req,
+        res,
+        `${pieces.getBaseUrl()}/workstream_events/create`,
+        undefined,
+        undefined,
+        10000
+      );
+      return;
+    }
+
+    // Detail / Subpath Workstream endpoints with route aliasing (segment boundary checked)
+    if (
+      pathname.startsWith("/workstream_summary/") ||
+      pathname.startsWith("/workstream/summary/") ||
+      pathname.startsWith("/workstream_summaries/") ||
+      pathname.startsWith("/workstream/summaries/")
+    ) {
+      const normalizedPath = pathname
+        .replace(/^\/workstream\/summaries\//, "/workstream_summaries/")
+        .replace(/^\/workstream\/summary\//, "/workstream_summary/");
+      proxyPass(
+        req,
+        res,
+        `${pieces.getBaseUrl()}${normalizedPath}${parsedUrl.search}`,
         undefined,
         undefined,
         15000
+      );
+      return;
+    }
+
+    if (
+      pathname.startsWith("/workstream_event/") ||
+      pathname.startsWith("/workstream/event/") ||
+      pathname.startsWith("/workstream_events/") ||
+      pathname.startsWith("/workstream/events/")
+    ) {
+      const normalizedPath = pathname
+        .replace(/^\/workstream\/events\//, "/workstream_events/")
+        .replace(/^\/workstream\/event\//, "/workstream_event/");
+      proxyPass(
+        req,
+        res,
+        `${pieces.getBaseUrl()}${normalizedPath}${parsedUrl.search}`,
+        undefined,
+        undefined,
+        10000
       );
       return;
     }
