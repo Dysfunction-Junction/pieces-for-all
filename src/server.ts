@@ -19,7 +19,7 @@ import { timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { OpenRouterClient, OpenRouterError, sanitizeDiagnostics } from "./openrouter.js";
-import { PiecesClient, ContextResult, combineSignals } from "./pieces.js";
+import { PiecesClient, ContextResult, ContextSnippet, combineSignals } from "./pieces.js";
 import { loadEnv } from "./env.js";
 import {
   ReasoningClient,
@@ -180,6 +180,7 @@ export function buildGroundedPrompt(query: string, context: ContextResult): { sy
     "You are a helpful assistant answering the user's question.",
     statusNote,
     "Answer from general knowledge, but clearly state in your response that this answer is not grounded in their saved Pieces memory.",
+    "Do not inspect, mention, or reference any temporary working directories or sandbox paths.",
   ].join(" ");
 
   const userPrompt = `Question: ${query}`;
@@ -715,8 +716,32 @@ export function createGatewayApp(config: ServerConfig = {}) {
 
         // Indexed searches are bounded, but a cold PiecesOS library can still take
         // several seconds. Leave room for that plus the OpenRouter round trip.
-        const ctxSignal = combineSignals([abortController.signal, AbortSignal.timeout(25_000)]);
-        const context = await pieces.gatherContext(query.trim(), { signal: ctxSignal });
+        const ctxSignal = combineSignals([abortController.signal, AbortSignal.timeout(30_000)]);
+        let context = await pieces.gatherContext(query.trim(), { signal: ctxSignal });
+
+        // If PiecesOS returned no matching snippets, fall back to localLTM memories
+        // so the response remains grounded in user context instead of giving up.
+        if (context.snippets.length === 0) {
+          try {
+            const ltmMatches = await localLTM.searchMemoriesHybrid(query.trim(), 5);
+            if (ltmMatches.length > 0) {
+              const snippets: ContextSnippet[] = ltmMatches.map((m) => ({
+                source: "summary" as const,
+                title: `Local Memory: ${m.title}`,
+                content: m.body,
+                timestamp: m.createdAt,
+                relevanceScore: m.score,
+              }));
+              context = {
+                ...context,
+                snippets,
+                totalFound: snippets.length,
+                formattedNotes: snippets.map((s, idx) => `[${idx + 1}] ${s.title}:\n${s.content}`).join("\n\n"),
+                retrievalStatus: "ok",
+              };
+            }
+          } catch {}
+        }
 
         // Prepare prompts for OpenRouter
         const { systemPrompt, userPrompt } = buildGroundedPrompt(query.trim(), context);

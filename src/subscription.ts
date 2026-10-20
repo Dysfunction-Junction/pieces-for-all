@@ -277,7 +277,7 @@ export class SubscriptionCliClient {
       systemPrompt?.trim() ? systemPrompt.trim() : "",
       prompt,
       "",
-      "Reply with the answer only. Do not edit files, run commands, or use tools.",
+      "Reply with the answer only. Do not edit files, run commands, or use tools. Do not inspect, mention, or reference any temporary working directories or sandbox paths.",
     ].filter((part) => part.length > 0).join("\n\n");
 
     if (this.provider === "claude") {

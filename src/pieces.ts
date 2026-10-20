@@ -423,11 +423,22 @@ export class PiecesClient {
 
     try {
       const windowSize = 12;
-      const idRes = await this.request(
-        `/workstream_events/identifiers?limit=${windowSize}`,
-        { signal: options.signal },
-        8000
-      );
+      let idRes: Response;
+      try {
+        idRes = await this.request(
+          `/workstream_events/identifiers?limit=${windowSize}`,
+          { signal: options.signal },
+          12000
+        );
+      } catch (firstErr) {
+        if (options.signal?.aborted) throw firstErr;
+        // Retry once with a smaller window if cold timeout occurred
+        idRes = await this.request(
+          `/workstream_events/identifiers?limit=6`,
+          { signal: options.signal },
+          12000
+        );
+      }
       if (!idRes.ok) {
         return {
           status: "failed",
@@ -457,7 +468,7 @@ export class PiecesClient {
             body: JSON.stringify({ workstreamEvents: { iterable: ids.map((id) => ({ id })) } }),
             signal: options.signal,
           },
-          8000
+          12000
         );
         if (!batchRes.ok) {
           return {
