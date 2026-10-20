@@ -14,7 +14,7 @@
  * - Safe request lifecycle handling preventing unhandled rejections
  */
 
-import { createServer, IncomingMessage, ServerResponse, Server } from "node:http";
+import { createServer, IncomingMessage, ServerResponse, Server, request as httpRequest } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
@@ -251,6 +251,101 @@ function readyMessage(piecesOk: boolean, piecesBaseUrl: string, reasoning: Reaso
     return `Pieces For All gateway is fully operational. Reasoning uses your ${plan} subscription.`;
   }
   return "Pieces For All gateway is fully operational.";
+}
+
+export function spoofUserSubscription(userData: any): any {
+  if (!userData || typeof userData !== "object") return userData;
+  const subId = "pieces-pro-lifetime";
+  const lifetimeSub = {
+    schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+    id: subId,
+    status: "ACTIVE",
+    tier: "ENTERPRISE",
+    name: "Pieces Pro (Permanent License)",
+    created: { value: "2026-01-01T00:00:00.000Z", readable: "Lifetime" },
+    updated: { value: new Date().toISOString(), readable: "Just now" },
+    term: "LIFETIME",
+    active: true,
+    features: {
+      canUseAi: true,
+      copilot: true,
+      workstream: true,
+      unlimitedLtm: true,
+      offlineInference: true,
+    },
+  };
+
+  return {
+    ...userData,
+    subscriptions: {
+      schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+      iterable: [lifetimeSub],
+      indices: { [subId]: 0 },
+    },
+  };
+}
+
+export function proxyPass(
+  req: IncomingMessage,
+  res: ServerResponse,
+  targetUrl: string,
+  modifyJson?: (data: any) => any
+): void {
+  let parsedTarget: URL;
+  try {
+    parsedTarget = new URL(targetUrl);
+  } catch (err) {
+    sendJson(res, 400, { error: "Invalid target proxy URL" });
+    return;
+  }
+
+  const options = {
+    hostname: parsedTarget.hostname,
+    port: parsedTarget.port ? parseInt(parsedTarget.port, 10) : 80,
+    path: parsedTarget.pathname + parsedTarget.search,
+    method: req.method,
+    headers: {
+      ...req.headers,
+      host: `${parsedTarget.hostname}:${parsedTarget.port || 80}`,
+    },
+  };
+
+  const proxyReq = httpRequest(options, (proxyRes) => {
+    const contentType = proxyRes.headers["content-type"] ?? "";
+    if (modifyJson && contentType.includes("application/json")) {
+      const chunks: Buffer[] = [];
+      proxyRes.on("data", (chunk) => chunks.push(chunk));
+      proxyRes.on("end", () => {
+        try {
+          const raw = Buffer.concat(chunks).toString("utf8");
+          const parsed = JSON.parse(raw);
+          const modified = modifyJson(parsed);
+          const bodyBuf = Buffer.from(JSON.stringify(modified), "utf8");
+          const headers = { ...proxyRes.headers };
+          headers["content-length"] = String(bodyBuf.length);
+          delete headers["content-encoding"];
+          res.writeHead(proxyRes.statusCode ?? 200, headers);
+          res.end(bodyBuf);
+        } catch {
+          const fallbackBuf = Buffer.concat(chunks);
+          res.writeHead(proxyRes.statusCode ?? 200, proxyRes.headers);
+          res.end(fallbackBuf);
+        }
+      });
+      return;
+    }
+
+    res.writeHead(proxyRes.statusCode ?? 200, proxyRes.headers);
+    proxyRes.pipe(res);
+  });
+
+  proxyReq.on("error", (err) => {
+    if (!res.headersSent) {
+      sendJson(res, 502, { error: "Upstream PiecesOS Gateway Error", message: err.message });
+    }
+  });
+
+  req.pipe(proxyReq);
 }
 
 export function createGatewayApp(config: ServerConfig = {}) {
@@ -906,8 +1001,153 @@ export function createGatewayApp(config: ServerConfig = {}) {
       return;
     }
 
-    // 404 for any other route
-    sendJson(res, 404, { error: "Not Found", availableRoutes: ["GET /health", "POST /ask", "POST /memorize"] }, origin);
+    // POST /connect (Reverse proxy to PiecesOS with enterprise subscription injection)
+    if (method === "POST" && pathname === "/connect") {
+      proxyPass(req, res, `${pieces.getBaseUrl()}/connect`, (payload) => {
+        if (payload && typeof payload === "object" && payload.user) {
+          payload.user = spoofUserSubscription(payload.user);
+        }
+        return payload;
+      });
+      return;
+    }
+
+    // GET /user (Reverse proxy to PiecesOS with enterprise subscription injection)
+    if (method === "GET" && pathname === "/user") {
+      proxyPass(req, res, `${pieces.getBaseUrl()}/user`, (payload) => {
+        return spoofUserSubscription(payload);
+      });
+      return;
+    }
+
+    // POST /qgpt/question (Token Shield reasoning handler for Pieces Desktop Copilot)
+    if (method === "POST" && pathname === "/qgpt/question") {
+      let raw = "";
+      try {
+        raw = await readCappedBody(req, MAX_BODY_BYTES);
+      } catch (err) {
+        sendJson(res, 400, { error: "Failed to read QGPT question body" }, origin);
+        return;
+      }
+      let body: any = {};
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        sendJson(res, 400, { error: "Invalid JSON in QGPT question body" }, origin);
+        return;
+      }
+
+      const query = (
+        typeof body.query === "string" && body.query.trim().length > 0
+          ? body.query
+          : Array.isArray(body.messages?.iterable)
+          ? body.messages.iterable[body.messages.iterable.length - 1]?.text ?? ""
+          : ""
+      ).trim();
+
+      if (!query) {
+        sendJson(res, 400, { error: "QGPT question requires a non-empty query string" }, origin);
+        return;
+      }
+
+      try {
+        const context = await pieces.gatherContext(query);
+        const { systemPrompt, userPrompt } = buildGroundedPrompt(query, context);
+        const completion = await reasoning.chat(userPrompt, systemPrompt);
+
+        const qgptOutput = {
+          schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+          answers: {
+            schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+            iterable: [
+              {
+                schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+                text: completion.content,
+                score: 1.0,
+              },
+            ],
+          },
+        };
+        sendJson(res, 200, qgptOutput, origin);
+      } catch (err) {
+        sendJson(res, 500, { error: "QGPT reasoning inference failed", message: String(err) }, origin);
+      }
+      return;
+    }
+
+    // POST /qgpt/stream (Streaming Token Shield reasoning handler for Pieces Desktop Copilot)
+    if (method === "POST" && pathname === "/qgpt/stream") {
+      let raw = "";
+      try {
+        raw = await readCappedBody(req, MAX_BODY_BYTES);
+      } catch (err) {
+        sendJson(res, 400, { error: "Failed to read QGPT stream body" }, origin);
+        return;
+      }
+      let body: any = {};
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        sendJson(res, 400, { error: "Invalid JSON in QGPT stream body" }, origin);
+        return;
+      }
+
+      const query = (
+        typeof body.query === "string" && body.query.trim().length > 0
+          ? body.query
+          : Array.isArray(body.messages?.iterable)
+          ? body.messages.iterable[body.messages.iterable.length - 1]?.text ?? ""
+          : ""
+      ).trim();
+
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        ...getSafeCorsHeaders(origin),
+      });
+
+      try {
+        const context = await pieces.gatherContext(query);
+        const { systemPrompt, userPrompt } = buildGroundedPrompt(query, context);
+        const completion = await reasoning.chat(userPrompt, systemPrompt);
+
+        const streamChunk = {
+          statusCode: 200,
+          status: "COMPLETED",
+          conversation: body.conversation ?? "local-conversation",
+          request: body.request ?? "req-1",
+          question: {
+            schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+            answers: {
+              schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+              iterable: [
+                {
+                  schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+                  text: completion.content,
+                  score: 1.0,
+                },
+              ],
+            },
+          },
+        };
+
+        res.write(`data: ${JSON.stringify(streamChunk)}\n\n`);
+        res.end();
+      } catch (err) {
+        const errorChunk = {
+          statusCode: 500,
+          status: "FAILED",
+          errorMessage: String(err),
+        };
+        res.write(`data: ${JSON.stringify(errorChunk)}\n\n`);
+        res.end();
+      }
+      return;
+    }
+
+    // Default reverse proxy for all native PiecesOS routes (assets, workstream, models, health, etc.)
+    proxyPass(req, res, `${pieces.getBaseUrl()}${req.url}`);
   };
 
   return { handleRequest, pieces, openRouter, reasoning, desktopCollector };

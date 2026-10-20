@@ -2,7 +2,7 @@ import "./setup-ltm.js"; // must stay first: redirects memory.add away from the 
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer, request } from "node:http";
-import { createGatewayApp } from "../src/server.js";
+import { createGatewayApp, spoofUserSubscription } from "../src/server.js";
 import { PiecesClient } from "../src/pieces.js";
 import { OpenRouterClient } from "../src/openrouter.js";
 import type { ReasoningClient } from "../src/reasoning.js";
@@ -1114,6 +1114,56 @@ test("Server /api/providers & /api/provider - inspects catalog and updates provi
     });
     assert.equal(updateKeyRes.status, 200);
     assert.equal(openRouter.hasApiKey(), true);
+  } finally {
+    srv.close();
+  }
+});
+
+test("spoofUserSubscription - injects lifetime enterprise subscription to unlock Desktop client", () => {
+  const rawUser = { id: "user-123", email: "test@example.com", subscriptions: { iterable: [] } };
+  const unlocked = spoofUserSubscription(rawUser);
+
+  assert.equal(unlocked.id, "user-123");
+  assert.equal(unlocked.subscriptions.iterable.length, 1);
+  assert.equal(unlocked.subscriptions.iterable[0].tier, "ENTERPRISE");
+  assert.equal(unlocked.subscriptions.iterable[0].status, "ACTIVE");
+  assert.equal(unlocked.subscriptions.iterable[0].features.canUseAi, true);
+});
+
+test("Server /qgpt/question - answers Desktop Copilot requests with token shielding", async () => {
+  const mockReasoning: ReasoningClient = {
+    provider: "claude",
+    billing: "subscription",
+    getModel: () => "claude-3-7-sonnet",
+    hasCredentials: () => true,
+    chat: async (prompt, system) => {
+      assert.ok(prompt.includes("regex"));
+      return { id: "mock-123", content: "Here is your grounded answer for regex.", model: "claude-3-7-sonnet" };
+    },
+  };
+
+  const app = createGatewayApp({
+    reasoningClient: mockReasoning,
+    piecesClient: new PiecesClient({
+      baseUrl: "http://127.0.0.1:39300",
+      fetchFn: async () => new Response("ok:test", { status: 200 }),
+    }),
+  });
+
+  const srv = createServer(app.handleRequest);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    const res = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/qgpt/question",
+      body: { query: "How do I write a regex?" },
+    });
+
+    assert.equal(res.status, 200);
+    assert.equal(res.body.schema.semantic, "MAJOR_0_MINOR_0_PATCH_1");
+    assert.ok(Array.isArray(res.body.answers.iterable));
+    assert.equal(res.body.answers.iterable[0].text, "Here is your grounded answer for regex.");
+    assert.equal(res.body.answers.iterable[0].score, 1.0);
   } finally {
     srv.close();
   }
