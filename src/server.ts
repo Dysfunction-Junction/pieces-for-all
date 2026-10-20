@@ -320,6 +320,26 @@ export function spoofUserSubscription(userData: any): any {
     : modifiedTarget;
 }
 
+export function buildConnectedContext(incoming?: any): any {
+  const schema = { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" };
+  const appId = "29943f30-c772-4530-a0f8-e22071d9e69f";
+  const app = incoming?.application || incoming || {};
+  return {
+    schema,
+    application: {
+      schema,
+      id: app.id || appId,
+      name: app.name || "PIECES_FOR_X",
+      version: app.version || "6.1.0",
+      platform: app.platform || "WINDOWS",
+      onboarded: app.onboarded ?? true,
+      privacy: app.privacy || "OPEN",
+      capabilities: app.capabilities || "BLUETOOTH",
+    },
+    user: spoofUserSubscription(incoming?.user || {}),
+  };
+}
+
 export function getAuthoritativeModelInventory(activeModelId: string = "1cd0c75c-6b78-4a77-8461-520dc1b1ae89") {
   const schema = { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" };
   const efficientModelId = "85522a10-19c2-4204-829c-b39067006e09"; // GPT-5.6 Luna
@@ -1178,16 +1198,14 @@ export function createGatewayApp(config: ServerConfig = {}) {
       return;
     }
 
-    // POST /connect (Reverse proxy to PiecesOS with enterprise subscription injection & startup fallback)
+    // POST /connect (Reverse proxy to PiecesOS with full OpenAPI Context & Enterprise fallback)
     if (method === "POST" && pathname === "/connect") {
       proxyPass(
         req,
         res,
         `${pieces.getBaseUrl()}/connect`,
-        (payload) => spoofUserSubscription(payload),
-        () => spoofUserSubscription({
-          application: { id: "29943f30-c772-4530-a0f8-e22071d9e69f", name: "OS_SERVER", version: "12.6.2", platform: "WINDOWS" },
-        })
+        (payload) => buildConnectedContext(payload),
+        () => buildConnectedContext()
       );
       return;
     }
