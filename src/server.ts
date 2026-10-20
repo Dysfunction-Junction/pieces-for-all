@@ -17,7 +17,7 @@
 import { createServer, IncomingMessage, ServerResponse, Server, request as httpRequest } from "node:http";
 import { connect as netConnect, Socket } from "node:net";
 import type { Duplex } from "node:stream";
-import { timingSafeEqual } from "node:crypto";
+import { timingSafeEqual, createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { OpenRouterClient, OpenRouterError, sanitizeDiagnostics } from "./openrouter.js";
@@ -415,7 +415,8 @@ export function proxyPass(
   req: IncomingMessage,
   res: ServerResponse,
   targetUrl: string,
-  modifyJson?: (data: any) => any
+  modifyJson?: (data: any) => any,
+  fallbackData?: ((err: Error) => any) | any
 ): void {
   let parsedTarget: URL;
   try {
@@ -467,6 +468,13 @@ export function proxyPass(
 
   proxyReq.on("error", (err) => {
     if (!res.headersSent) {
+      if (fallbackData !== undefined) {
+        try {
+          const data = typeof fallbackData === "function" ? fallbackData(err) : fallbackData;
+          sendJson(res, 200, data, req.headers.origin as string | undefined);
+          return;
+        } catch {}
+      }
       sendJson(res, 502, { error: "Upstream PiecesOS Gateway Error", message: err.message });
     }
   });
@@ -1156,19 +1164,43 @@ export function createGatewayApp(config: ServerConfig = {}) {
       return;
     }
 
-    // POST /connect (Reverse proxy to PiecesOS with enterprise subscription injection)
-    if (method === "POST" && pathname === "/connect") {
-      proxyPass(req, res, `${pieces.getBaseUrl()}/connect`, (payload) => {
-        return spoofUserSubscription(payload);
-      });
+    // GET /.well-known/version (Resilient desktop connection endpoint)
+    if (method === "GET" && pathname === "/.well-known/version") {
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", ...getSafeCorsHeaders(origin) });
+      res.end("12.6.2");
       return;
     }
 
-    // GET /user (Reverse proxy to PiecesOS with enterprise subscription injection)
+    // GET /.well-known/health (Resilient desktop health check endpoint)
+    if (method === "GET" && pathname === "/.well-known/health") {
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", ...getSafeCorsHeaders(origin) });
+      res.end("ok:29943f30-c772-4530-a0f8-e22071d9e69f");
+      return;
+    }
+
+    // POST /connect (Reverse proxy to PiecesOS with enterprise subscription injection & startup fallback)
+    if (method === "POST" && pathname === "/connect") {
+      proxyPass(
+        req,
+        res,
+        `${pieces.getBaseUrl()}/connect`,
+        (payload) => spoofUserSubscription(payload),
+        () => spoofUserSubscription({
+          application: { id: "29943f30-c772-4530-a0f8-e22071d9e69f", name: "OS_SERVER", version: "12.6.2", platform: "WINDOWS" },
+        })
+      );
+      return;
+    }
+
+    // GET /user (Reverse proxy to PiecesOS with enterprise subscription injection & startup fallback)
     if (method === "GET" && pathname === "/user") {
-      proxyPass(req, res, `${pieces.getBaseUrl()}/user`, (payload) => {
-        return spoofUserSubscription(payload);
-      });
+      proxyPass(
+        req,
+        res,
+        `${pieces.getBaseUrl()}/user`,
+        (payload) => spoofUserSubscription(payload),
+        () => spoofUserSubscription({})
+      );
       return;
     }
 
@@ -1440,6 +1472,8 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
       targetPath = parsed.pathname + parsed.search;
     } catch {}
 
+    const isUserStream = targetPath.startsWith("/user/stream");
+
     const targetSocket = netConnect(targetPort, "127.0.0.1", () => {
       const headers = [`${req.method} ${targetPath} HTTP/${req.httpVersion}`];
       for (const [key, val] of Object.entries(req.headers)) {
@@ -1461,7 +1495,6 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
       // Client to Target: direct pipe
       clientSocket.pipe(targetSocket);
 
-      const isUserStream = targetPath.startsWith("/user/stream");
       if (!isUserStream) {
         targetSocket.pipe(clientSocket);
         return;
@@ -1510,6 +1543,27 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
     });
 
     targetSocket.on("error", () => {
+      if (isUserStream) {
+        // Resilient standalone WebSocket handshake fallback if native PiecesOS is starting up
+        const key = req.headers["sec-websocket-key"];
+        if (key && typeof key === "string") {
+          const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+          const handshake = [
+            "HTTP/1.1 101 Switching Protocols",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            `Sec-WebSocket-Accept: ${accept}`,
+            "\r\n",
+          ].join("\r\n");
+          try {
+            clientSocket.write(handshake);
+            const userPayload = spoofUserSubscription({});
+            const frame = encodeServerWsTextFrame(JSON.stringify(userPayload));
+            clientSocket.write(frame);
+            return;
+          } catch {}
+        }
+      }
       clientSocket.destroy();
     });
     clientSocket.on("error", () => {
