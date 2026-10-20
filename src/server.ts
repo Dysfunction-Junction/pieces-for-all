@@ -44,6 +44,13 @@ import { ArchiveClient } from "./archive-client.js";
 import { DesktopCollector } from "./desktop-collector.js";
 import { PortGuardian } from "./port-guardian.js";
 import { globalModelCatalog } from "./models-catalog.js";
+import { defaultCredentialCheck, type SubscriptionProvider } from "./subscription.js";
+import {
+  buildModelInventory,
+  DEFAULT_INVENTORY_SELECTION,
+  parseInventorySelection,
+  type InventorySelection,
+} from "./model-inventory.js";
 
 function safeCompareTokens(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
@@ -600,48 +607,8 @@ export function buildEmptyWorkstreamEnvelope(): any {
   };
 }
 
-export function getAuthoritativeModelInventory(activeModelId: string = "4bf2fb57-da0a-4905-90ab-66c9bcf389a1") {
-  const schema = { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" };
-  const efficientModelId = "4bf2fb57-da0a-4905-90ab-66c9bcf389a1"; // Gemini-2.5 Flash Chat Model
-  const balancedModelId = "ad16d1ab-9ee3-4bc3-a566-5fa2638b51d7"; // Claude 4.6 Sonnet Chat Model
-  const accurateModelId = "f4123f10-644c-4df7-8b65-3b1cdfa2166e"; // Claude 4.6 Opus Chat Model
-
-  return {
-    schema,
-    refreshedAtUnixMs: Date.now(),
-    selection: {
-      schema,
-      current: {
-        schema,
-        id: activeModelId,
-      },
-    },
-    tiers: {
-      schema,
-      efficient: {
-        schema,
-        id: efficientModelId,
-      },
-      balanced: {
-        schema,
-        id: balancedModelId,
-      },
-      accurate: {
-        schema,
-        id: accurateModelId,
-      },
-    },
-    providers: [
-      { schema, provider: "ANTHROPIC" },
-      { schema, provider: "OPENAI" },
-      { schema, provider: "GOOGLE" },
-      { schema, provider: "X_AI" },
-    ],
-    platforms: [
-      { schema, platform: "OPENROUTER" },
-    ],
-    credentials: [],
-  };
+export function getAuthoritativeModelInventory(selection: InventorySelection = DEFAULT_INVENTORY_SELECTION) {
+  return buildModelInventory(selection);
 }
 
 export function parseServerWsFrame(buffer: Buffer): {
@@ -841,7 +808,26 @@ export function createGatewayApp(config: ServerConfig = {}) {
   const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
   const startTime = Date.now();
   let activeInferences = 0;
-  let currentCopilotModelId = "4bf2fb57-da0a-4905-90ab-66c9bcf389a1";
+  let currentInventorySelection: InventorySelection = DEFAULT_INVENTORY_SELECTION;
+  // Routes Desktop Copilot chat to the provider picked in the model selector; falls back to the
+  // default reasoning client (Triad failover) when that provider is unavailable or fails.
+  const SELECTION_PROVIDER_MAP: Record<string, SubscriptionProvider> = {
+    ANTHROPIC: "claude",
+    OPENAI: "codex",
+    GOOGLE: "antigravity",
+  };
+  const chatForSelection = async (userPrompt: string, systemPrompt: string) => {
+    const mapped = SELECTION_PROVIDER_MAP[currentInventorySelection.provider];
+    if (config.reasoningClient || !mapped || !defaultCredentialCheck(mapped)) {
+      return reasoning.chat(userPrompt, systemPrompt);
+    }
+    try {
+      return await buildReasoningClient(mapped, openRouter).chat(userPrompt, systemPrompt);
+    } catch (err) {
+      console.warn(`[gateway] selected provider ${mapped} failed (${String(err).slice(0, 120)}); falling back to default reasoning`);
+      return reasoning.chat(userPrompt, systemPrompt);
+    }
+  };
   let envArchive: ArchiveClient | null | undefined;
   const getArchive = (): ArchiveClient | null => {
     if (config.archiveClient !== undefined) return config.archiveClient;
@@ -1605,16 +1591,17 @@ export function createGatewayApp(config: ServerConfig = {}) {
           const raw = await readCappedBody(req, MAX_BODY_BYTES);
           if (raw.trim().length > 0) {
             const body = JSON.parse(raw);
-            const requestedModel = body.selection?.current?.id || (typeof body.selection?.current === "string" ? body.selection.current : undefined);
-            if (requestedModel) {
-              currentCopilotModelId = requestedModel;
+            const picked = parseInventorySelection(body);
+            if (picked) {
+              currentInventorySelection = picked;
             }
+            console.log(`[gateway] inventory POST keys=${Object.keys(body).join(",")} selection=${picked ? `${picked.platform}/${picked.provider}/${picked.variant}` : "none"}`);
           }
         } catch {
           // If body reading fails or empty, keep existing selection
         }
       }
-      const inventory = getAuthoritativeModelInventory(currentCopilotModelId);
+      const inventory = getAuthoritativeModelInventory(currentInventorySelection);
       sendJson(res, 200, inventory, origin);
       return;
     }
@@ -1826,7 +1813,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
       try {
         const context = await gatherFusedContext(pieces, query, { deepSearch: true, ltmLimit: 15, archiveClient: envArchive });
         const { systemPrompt, userPrompt } = buildGroundedPrompt(query, context);
-        const completion = await reasoning.chat(userPrompt, systemPrompt);
+        const completion = await chatForSelection(userPrompt, systemPrompt);
 
         const qgptOutput = {
           schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
@@ -1883,7 +1870,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
       try {
         const context = await gatherFusedContext(pieces, query, { deepSearch: true, ltmLimit: 15, archiveClient: envArchive });
         const { systemPrompt, userPrompt } = buildGroundedPrompt(query, context);
-        const completion = await reasoning.chat(userPrompt, systemPrompt);
+        const completion = await chatForSelection(userPrompt, systemPrompt);
 
         const streamChunk = {
           statusCode: 200,
@@ -1923,7 +1910,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
     proxyPass(req, res, `${pieces.getBaseUrl()}${parsedUrl.pathname}${parsedUrl.search}`);
   };
 
-  return { handleRequest, pieces, openRouter, reasoning, desktopCollector, portGuardian, getArchive };
+  return { handleRequest, pieces, openRouter, reasoning, desktopCollector, portGuardian, getArchive, chatForSelection };
 }
 
 /**
@@ -1945,7 +1932,7 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
   const parsedPort = process.env.PORT ? parseInt(process.env.PORT, 10) : NaN;
   const port = config.port ?? (!Number.isNaN(parsedPort) ? parsedPort : DEFAULT_PORT);
   const host = config.host ?? DEFAULT_HOST;
-  const { handleRequest, pieces, reasoning, desktopCollector, portGuardian, getArchive } = createGatewayApp(config);
+  const { handleRequest, pieces, reasoning, desktopCollector, portGuardian, getArchive, chatForSelection } = createGatewayApp(config);
 
   const server = createServer((req, res) => {
     handleRequest(req, res).catch((err) => {
@@ -2043,7 +2030,7 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
                 const archive = getArchive ? getArchive() : null;
                 const context = await gatherFusedContext(pieces, query, { deepSearch: true, ltmLimit: 30, archiveClient: archive });
                 const { systemPrompt, userPrompt } = buildGroundedPrompt(query, context);
-                const completion = await reasoning.chat(userPrompt, systemPrompt);
+                const completion = await chatForSelection(userPrompt, systemPrompt);
 
                 const inProgressFrame = encodeServerWsTextFrame(JSON.stringify({
                   request: requestId,
@@ -2063,22 +2050,23 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
                     },
                   },
                 }));
-                clientSocket.write(inProgressFrame);
-
-                const completedFrame = encodeServerWsTextFrame(JSON.stringify({
-                  request: requestId,
-                  conversation: convId,
-                  status: "COMPLETED",
-                  statusCode: 204,
-                }));
-                clientSocket.write(completedFrame);
+                if (clientSocket.writable && !clientSocket.destroyed) {
+                  try {
+                    clientSocket.write(inProgressFrame);
+                    clientSocket.write(completedFrame);
+                  } catch {}
+                }
               } catch (err: any) {
-                const errFrame = encodeServerWsTextFrame(JSON.stringify({
-                  status: "FAILED",
-                  statusCode: 500,
-                  errorMessage: err?.message ?? String(err),
-                }));
-                clientSocket.write(errFrame);
+                if (clientSocket.writable && !clientSocket.destroyed) {
+                  try {
+                    const errFrame = encodeServerWsTextFrame(JSON.stringify({
+                      status: "FAILED",
+                      statusCode: 500,
+                      errorMessage: err?.message ?? String(err),
+                    }));
+                    clientSocket.write(errFrame);
+                  } catch {}
+                }
               }
             }
           }
@@ -2328,6 +2316,14 @@ const isDirectExecution =
   resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isDirectExecution) {
+  process.on("uncaughtException", (err) => {
+    console.error("[pieces-for-all] Uncaught Exception:", err);
+  });
+
+  process.on("unhandledRejection", (reason) => {
+    console.error("[pieces-for-all] Unhandled Rejection:", reason);
+  });
+
   startGatewayServer()
     .catch((err) => {
       console.error("[pieces-for-all] Failed to start gateway server:", err);

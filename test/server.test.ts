@@ -1246,58 +1246,49 @@ test("WebSocket frame encode and decode roundtrip", () => {
   assert.equal(parsed.remaining.length, 0);
 });
 
-test("Server /models/inventory - returns authoritative model inventory", async () => {
+test("Server /models/inventory - returns Desktop-shaped model inventory", async () => {
   const app = createGatewayApp({});
   const srv = createServer(app.handleRequest);
   await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
   try {
-    const postRes = await makeLocalRequest(srv, {
-      method: "POST",
-      path: "/models/inventory",
-      body: {},
-    });
+    const postRes = await makeLocalRequest(srv, { method: "POST", path: "/models/inventory", body: {} });
     assert.equal(postRes.status, 200);
     assert.ok(postRes.body.refreshedAtUnixMs > 0);
-    assert.equal(postRes.body.selection.current.id, "4bf2fb57-da0a-4905-90ab-66c9bcf389a1");
-    assert.equal(postRes.body.tiers.efficient.id, "4bf2fb57-da0a-4905-90ab-66c9bcf389a1");
-    assert.equal(postRes.body.tiers.balanced.id, "ad16d1ab-9ee3-4bc3-a566-5fa2638b51d7");
-    assert.equal(postRes.body.tiers.accurate.id, "f4123f10-644c-4df7-8b65-3b1cdfa2166e");
-    assert.ok(Array.isArray(postRes.body.providers));
-    assert.ok(postRes.body.providers.length >= 4);
+    assert.deepEqual(
+      [postRes.body.selection.platform, postRes.body.selection.provider, postRes.body.selection.variant],
+      ["OPENROUTER", "ANTHROPIC", "BALANCED"]
+    );
+    assert.equal(postRes.body.tiers.speed.variant, "SPEED");
+    assert.equal(postRes.body.tiers.balanced.variant, "BALANCED");
+    assert.equal(postRes.body.tiers.accuracy.variant, "ACCURACY");
+    assert.equal(postRes.body.platforms.length, 1);
+    const providers = postRes.body.platforms[0].providers.map((p: any) => p.provider);
+    assert.deepEqual(providers, ["ANTHROPIC", "OPENAI", "GOOGLE", "X_AI"]);
+    assert.ok(postRes.body.platforms[0].providers[0].models.length > 0);
 
-    const getRes = await makeLocalRequest(srv, {
-      method: "GET",
-      path: "/models/inventory",
-    });
-    assert.equal(getRes.status, 200);
-    assert.equal(getRes.body.selection.current.id, "4bf2fb57-da0a-4905-90ab-66c9bcf389a1");
-
-    // Update selection via POST
+    // Update selection via POST using Desktop's {platform, provider, variant} shape
     const updateRes = await makeLocalRequest(srv, {
       method: "POST",
       path: "/models/inventory",
-      body: {
-        selection: {
-          current: { id: "64e53b65-40b9-4c33-9d5b-517d5c60f8df" },
-        },
-      },
+      body: { selection: { platform: "OPENROUTER", provider: "OPENAI", variant: "SPEED" } },
     });
     assert.equal(updateRes.status, 200);
-    assert.equal(updateRes.body.selection.current.id, "64e53b65-40b9-4c33-9d5b-517d5c60f8df");
+    assert.equal(updateRes.body.selection.provider, "OPENAI");
+    assert.equal(updateRes.body.selection.variant, "SPEED");
 
-    // Verify persisted selection on subsequent GET
-    const verifyGet = await makeLocalRequest(srv, {
-      method: "GET",
-      path: "/models/inventory",
-    });
-    assert.equal(verifyGet.status, 200);
-    assert.equal(verifyGet.body.selection.current.id, "64e53b65-40b9-4c33-9d5b-517d5c60f8df");
+    // Persisted on subsequent GET
+    const verifyGet = await makeLocalRequest(srv, { method: "GET", path: "/models/inventory" });
+    assert.equal(verifyGet.body.selection.provider, "OPENAI");
 
-    // Rejects unsupported HTTP method
-    const delRes = await makeLocalRequest(srv, {
-      method: "DELETE",
+    // Invalid selections are ignored, keeping the previous one
+    const bad = await makeLocalRequest(srv, {
+      method: "POST",
       path: "/models/inventory",
+      body: { selection: { provider: "NOPE", variant: "SPEED" } },
     });
+    assert.equal(bad.body.selection.provider, "OPENAI");
+
+    const delRes = await makeLocalRequest(srv, { method: "DELETE", path: "/models/inventory" });
     assert.equal(delRes.status, 405);
     assert.equal(delRes.headers.allow, "GET, POST, OPTIONS");
   } finally {
