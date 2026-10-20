@@ -5,6 +5,7 @@ import { createServer, request } from "node:http";
 import {
   createGatewayApp,
   spoofUserSubscription,
+  buildConnectedContext,
   parseServerWsFrame,
   encodeServerWsTextFrame,
   getLifetimeSubscription,
@@ -1328,4 +1329,56 @@ test("Server /os/nano_models/prepare - handles on-device nano model preparation"
   } finally {
     srv.close();
   }
+});
+
+test("buildConnectedContext - contract invariants, null-safety, and enum coercion", () => {
+  // Test undefined / null input
+  const ctxDefault = buildConnectedContext();
+  assert.equal(ctxDefault.schema.migration, 24);
+  assert.equal(typeof ctxDefault.os, "string");
+  assert.equal(ctxDefault.health.os.version, "12.6.2");
+  assert.equal(ctxDefault.application.name, "PIECES_FOR_X");
+  assert.equal(ctxDefault.application.capabilities, "BLENDED");
+  assert.equal(ctxDefault.application.platform, "WINDOWS");
+  assert.equal(ctxDefault.application.privacy, "OPEN");
+  assert.equal(ctxDefault.application.mechanism, "MANUAL");
+  assert.equal(ctxDefault.application.onboarded, true);
+  assert.equal(ctxDefault.user.subscriptions.iterable.length, 1);
+  assert.equal(ctxDefault.user.subscriptions.iterable[0].tier, "ENTERPRISE");
+
+  // Test nested Desktop 6.1.0 connect body with unknown enums
+  const ctxDesktop = buildConnectedContext({
+    application: {
+      id: "app-123",
+      name: "PIECES_FOR_DESKTOP",
+      version: "6.1.0",
+      capabilities: "INVALID_UNKNOWN",
+      platform: "UNKNOWN_OS",
+      privacy: "INVALID_PRIVACY",
+      mechanism: "ROBOT",
+      onboarded: false,
+    },
+    health: {
+      os: { id: "client-faked-os", version: "99.9.9" },
+    },
+  });
+  assert.equal(ctxDesktop.application.id, "app-123");
+  assert.equal(ctxDesktop.application.name, "PIECES_FOR_DESKTOP");
+  assert.equal(ctxDesktop.application.capabilities, "BLENDED"); // coerced safely
+  assert.equal(ctxDesktop.application.platform, "WINDOWS"); // coerced safely
+  assert.equal(ctxDesktop.application.privacy, "OPEN"); // coerced safely
+  assert.equal(ctxDesktop.application.mechanism, "MANUAL"); // coerced safely
+  assert.equal(ctxDesktop.application.onboarded, false); // explicit false preserved
+  // Health is server-authoritative
+  assert.equal(ctxDesktop.health.os.version, "12.6.2");
+
+  // Test legacy flat body
+  const ctxFlat = buildConnectedContext({
+    name: "PIECES_FOR_LEGACY",
+    version: "5.0.0",
+    capabilities: "CLOUD",
+  });
+  assert.equal(ctxFlat.application.name, "PIECES_FOR_LEGACY");
+  assert.equal(ctxFlat.application.capabilities, "CLOUD");
+  assert.equal(ctxFlat.application.onboarded, true);
 });

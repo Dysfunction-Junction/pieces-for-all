@@ -320,27 +320,38 @@ export function spoofUserSubscription(userData: any): any {
     : modifiedTarget;
 }
 
+const pickEnum = <T extends string>(val: unknown, allowed: readonly T[], fallback: T): T =>
+  typeof val === "string" && (allowed as readonly string[]).includes(val) ? (val as T) : fallback;
+
 export function buildConnectedContext(incoming?: any): any {
   const schema = { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" };
   const osId = "29943f30-c772-4530-a0f8-e22071d9e69f";
-  const app = incoming?.application || {};
+  const defaultAppId = "da86a098-e956-457c-a795-8a1b16213009";
+
+  // Support both nested { application: { ... } } and legacy flat { name: "...", ... }
+  const app =
+    incoming?.application && typeof incoming.application === "object" && !Array.isArray(incoming.application)
+      ? incoming.application
+      : incoming && typeof incoming === "object" && !Array.isArray(incoming) && !incoming.os
+        ? incoming
+        : {};
 
   return {
     schema,
-    os: incoming?.os || osId,
+    os: typeof incoming?.os === "string" && incoming.os.trim().length > 0 ? incoming.os.trim() : osId,
     application: {
       schema,
-      id: app.id || "da86a098-e956-457c-a795-8a1b16213009",
-      name: app.name || "PIECES_FOR_X",
-      version: app.version || "6.1.0",
-      platform: app.platform || "WINDOWS",
-      onboarded: app.onboarded ?? false,
-      privacy: app.privacy || "OPEN",
-      capabilities: app.capabilities || "BLENDED",
-      mechanism: app.mechanism || "MANUAL",
-      automaticUnload: app.automaticUnload ?? false,
+      id: typeof app.id === "string" && app.id.trim().length > 0 ? app.id.trim() : defaultAppId,
+      name: typeof app.name === "string" && app.name.trim().length > 0 ? app.name.trim() : "PIECES_FOR_X",
+      version: typeof app.version === "string" && app.version.trim().length > 0 ? app.version.trim() : "6.1.0",
+      platform: pickEnum(app.platform, ["WINDOWS", "MACOS", "LINUX", "IOS", "ANDROID", "WEB"] as const, "WINDOWS"),
+      onboarded: typeof app.onboarded === "boolean" ? app.onboarded : true,
+      privacy: pickEnum(app.privacy, ["OPEN", "CLOSED", "ANONYMOUS"] as const, "OPEN"),
+      capabilities: pickEnum(app.capabilities, ["BLENDED", "LOCAL", "CLOUD"] as const, "BLENDED"),
+      mechanism: pickEnum(app.mechanism, ["MANUAL", "AUTOMATIC"] as const, "MANUAL"),
+      automaticUnload: typeof app.automaticUnload === "boolean" ? app.automaticUnload : false,
     },
-    health: incoming?.health || {
+    health: {
       os: {
         id: osId,
         version: "12.6.2",
