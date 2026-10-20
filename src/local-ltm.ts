@@ -26,7 +26,8 @@ function getDefaultLtmFile(): string {
 }
 
 function tokenize(text: string): Set<string> {
-  const words = text
+  const camelSplit = text.replace(/([a-z\d])([A-Z])/g, "$1 $2");
+  const words = camelSplit
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\s]/gu, " ")
     .split(/\s+/)
@@ -48,7 +49,7 @@ function computeSimilarity(queryTokens: Set<string>, docTokens: Set<string>): nu
 // similarity ranks results rather than gating them; the floor only drops
 // clearly unrelated text that also has zero keyword overlap.
 const SEMANTIC_WEIGHT = 0.7;
-const MIN_COSINE = Number(process.env.EXOCORTEX_EMBED_MIN_COSINE ?? "0.5");
+const MIN_COSINE = Number(process.env.EXOCORTEX_EMBED_MIN_COSINE ?? "0.35");
 
 export interface LocalLTMOptions {
   /** Optional semantic embedder. Omit (or null) for pure token-overlap search. */

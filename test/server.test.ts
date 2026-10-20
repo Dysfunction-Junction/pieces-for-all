@@ -1258,10 +1258,10 @@ test("Server /models/inventory - returns authoritative model inventory", async (
     });
     assert.equal(postRes.status, 200);
     assert.ok(postRes.body.refreshedAtUnixMs > 0);
-    assert.equal(postRes.body.selection.current.id, "1cd0c75c-6b78-4a77-8461-520dc1b1ae89");
-    assert.equal(postRes.body.tiers.efficient.id, "85522a10-19c2-4204-829c-b39067006e09");
-    assert.equal(postRes.body.tiers.balanced.id, "64e53b65-40b9-4c33-9d5b-517d5c60f8df");
-    assert.equal(postRes.body.tiers.accurate.id, "1cd0c75c-6b78-4a77-8461-520dc1b1ae89");
+    assert.equal(postRes.body.selection.current.id, "4bf2fb57-da0a-4905-90ab-66c9bcf389a1");
+    assert.equal(postRes.body.tiers.efficient.id, "4bf2fb57-da0a-4905-90ab-66c9bcf389a1");
+    assert.equal(postRes.body.tiers.balanced.id, "ad16d1ab-9ee3-4bc3-a566-5fa2638b51d7");
+    assert.equal(postRes.body.tiers.accurate.id, "f4123f10-644c-4df7-8b65-3b1cdfa2166e");
     assert.ok(Array.isArray(postRes.body.providers));
     assert.ok(postRes.body.providers.length >= 4);
 
@@ -1270,7 +1270,7 @@ test("Server /models/inventory - returns authoritative model inventory", async (
       path: "/models/inventory",
     });
     assert.equal(getRes.status, 200);
-    assert.equal(getRes.body.selection.current.id, "1cd0c75c-6b78-4a77-8461-520dc1b1ae89");
+    assert.equal(getRes.body.selection.current.id, "4bf2fb57-da0a-4905-90ab-66c9bcf389a1");
 
     // Update selection via POST
     const updateRes = await makeLocalRequest(srv, {

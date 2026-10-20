@@ -11,10 +11,10 @@
 
 export const DEFAULT_PIECES_BASE_URL = "http://127.0.0.1:39300";
 export const DEFAULT_TIMEOUT_MS = 5000;
-export const MAX_ASSET_SNIPPETS = parseInt(process.env.MAX_ASSET_SNIPPETS ?? "15", 10);
-export const MAX_EVENT_SNIPPETS = parseInt(process.env.MAX_EVENT_SNIPPETS ?? "20", 10);
-export const MAX_SUMMARY_SNIPPETS = parseInt(process.env.MAX_SUMMARY_SNIPPETS ?? "10", 10);
-export const MAX_SNIPPET_CHARS = parseInt(process.env.MAX_SNIPPET_CHARS ?? "3000", 10);
+export const MAX_ASSET_SNIPPETS = parseInt(process.env.MAX_ASSET_SNIPPETS ?? "30", 10);
+export const MAX_EVENT_SNIPPETS = parseInt(process.env.MAX_EVENT_SNIPPETS ?? "40", 10);
+export const MAX_SUMMARY_SNIPPETS = parseInt(process.env.MAX_SUMMARY_SNIPPETS ?? "25", 10);
+export const MAX_SNIPPET_CHARS = parseInt(process.env.MAX_SNIPPET_CHARS ?? "12000", 10);
 
 export interface PiecesClientOptions {
   baseUrl?: string;
@@ -264,18 +264,38 @@ export class PiecesClient {
   /**
    * Extract keywords from query for text search scoring.
    * Filters English stopwords, preserves Unicode characters (e.g. accented letters),
+   * splits camelCase/snake_case/kebab-case compound tokens, supports 2-letter technical acronyms,
    * and extracts CJK character bigrams for Chinese, Japanese, and Korean scripts.
    */
   public extractKeywords(query: string): string[] {
-    const normalized = query.toLowerCase();
+    const rawNormalized = query.toLowerCase();
 
-    // Replace CJK character sequences with whitespace so adjacent Latin/accented words are cleanly separated
-    const nonCjk = normalized.replace(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu, " ");
-    const words = nonCjk
+    // Preserve the raw query words (e.g. "typescript")
+    const nonCjkRaw = rawNormalized.replace(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu, " ");
+    const rawWords = nonCjkRaw
       .split(/[^\p{L}\p{N}]+/u)
-      .filter((w) => w.length >= 3 && !STOPWORDS.has(w));
+      .map((w) => w.trim())
+      .filter((w) => {
+        if (w.length >= 3 && !STOPWORDS.has(w)) return true;
+        if (w.length === 2 && /^(ai|os|ha|ui|db|ws|ip|pr|js|ts|py|go|rs|sh|id|md|io|vm)$/i.test(w)) return true;
+        return false;
+      });
 
-    const cjkMatches = normalized.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu) ?? [];
+    // Sub-token splitting for compound identifiers (camelCase, snake_case, etc.)
+    const camelSplit = query.replace(/([a-z\d])([A-Z])/g, "$1 $2").toLowerCase();
+    const nonCjkCamel = camelSplit.replace(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu, " ");
+    const subWords = nonCjkCamel
+      .split(/[^\p{L}\p{N}]+/u)
+      .map((w) => w.trim())
+      .filter((w) => {
+        if (w.length >= 3 && !STOPWORDS.has(w)) return true;
+        if (w.length === 2 && /^(ai|os|ha|ui|db|ws|ip|pr|js|ts|py|go|rs|sh|id|md|io|vm)$/i.test(w)) return true;
+        return false;
+      });
+
+    const words = [...new Set([...rawWords, ...subWords])];
+
+    const cjkMatches = rawNormalized.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu) ?? [];
     const cjkTokens: string[] = [];
     for (const seq of cjkMatches) {
       if (seq.length >= 2) {
@@ -288,8 +308,20 @@ export class PiecesClient {
   }
 
   public scoreText(text: string, keywords: string[]): number {
+    if (!text || keywords.length === 0) return 0;
     const lower = text.toLowerCase();
-    return keywords.reduce((score, kw) => (lower.includes(kw) ? score + 1 : score), 0);
+    let score = 0;
+    for (const kw of keywords) {
+      if (lower.includes(kw)) {
+        score += 1;
+        // Exact whole-word boundary bonus
+        const regex = new RegExp(`\\b${kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i");
+        if (regex.test(lower)) {
+          score += 0.5;
+        }
+      }
+    }
+    return score;
   }
 
   /**

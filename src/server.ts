@@ -206,12 +206,12 @@ export async function gatherFusedContext(
   options: { signal?: AbortSignal; deepSearch?: boolean; ltmLimit?: number; archiveClient?: ArchiveClient | null } = {}
 ): Promise<ContextResult> {
   const signal = options.signal ?? AbortSignal.timeout(30_000);
-  const ltmLimit = options.ltmLimit ?? 15;
+  const ltmLimit = options.ltmLimit ?? 30;
 
   const [piecesResult, ltmMatches, archiveResult] = await Promise.all([
     pieces.gatherContext(query, { signal, deepSearch: options.deepSearch ?? true }).catch(() => null),
     localLTM.searchMemoriesHybrid(query, ltmLimit).catch(() => []),
-    options.archiveClient ? options.archiveClient.search(query, 5).catch(() => null) : Promise.resolve(null),
+    options.archiveClient ? options.archiveClient.search(query, 15).catch(() => null) : Promise.resolve(null),
   ]);
 
   const piecesSnippets = piecesResult?.snippets ?? [];
@@ -549,11 +549,11 @@ export function buildConnectedContext(incoming?: any): any {
   };
 }
 
-export function getAuthoritativeModelInventory(activeModelId: string = "1cd0c75c-6b78-4a77-8461-520dc1b1ae89") {
+export function getAuthoritativeModelInventory(activeModelId: string = "4bf2fb57-da0a-4905-90ab-66c9bcf389a1") {
   const schema = { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" };
-  const efficientModelId = "85522a10-19c2-4204-829c-b39067006e09"; // GPT-5.6 Luna
-  const balancedModelId = "64e53b65-40b9-4c33-9d5b-517d5c60f8df"; // Gemini 3.8 Flash
-  const accurateModelId = "1cd0c75c-6b78-4a77-8461-520dc1b1ae89"; // Claude Opus 5.5
+  const efficientModelId = "4bf2fb57-da0a-4905-90ab-66c9bcf389a1"; // Gemini-2.5 Flash Chat Model
+  const balancedModelId = "ad16d1ab-9ee3-4bc3-a566-5fa2638b51d7"; // Claude 4.6 Sonnet Chat Model
+  const accurateModelId = "f4123f10-644c-4df7-8b65-3b1cdfa2166e"; // Claude 4.6 Opus Chat Model
 
   return {
     schema,
@@ -618,6 +618,46 @@ export function parseServerWsFrame(buffer: Buffer): {
   const payload = buffer.subarray(offset, totalFrameLen);
   const remaining = buffer.subarray(totalFrameLen);
   return { opcode, payload, remaining, rawFrame };
+}
+
+export function parseClientWsFrame(buffer: Buffer): {
+  opcode: number;
+  payload: Buffer;
+  remaining: Buffer;
+} | null {
+  if (buffer.length < 2) return null;
+  const opcode = buffer[0] & 0x0f;
+  const isMasked = (buffer[1] & 0x80) !== 0;
+  let offset = 2;
+  let payloadLen = buffer[1] & 0x7f;
+  if (payloadLen === 126) {
+    if (buffer.length < 4) return null;
+    payloadLen = buffer.readUInt16BE(2);
+    offset = 4;
+  } else if (payloadLen === 127) {
+    if (buffer.length < 10) return null;
+    payloadLen = Number(buffer.readBigUInt64BE(2));
+    offset = 10;
+  }
+  let maskingKey: Buffer | null = null;
+  if (isMasked) {
+    if (buffer.length < offset + 4) return null;
+    maskingKey = buffer.subarray(offset, offset + 4);
+    offset += 4;
+  }
+  const totalFrameLen = offset + payloadLen;
+  if (buffer.length < totalFrameLen) return null;
+  const rawPayload = buffer.subarray(offset, totalFrameLen);
+  const payload = Buffer.alloc(payloadLen);
+  if (isMasked && maskingKey) {
+    for (let i = 0; i < payloadLen; i++) {
+      payload[i] = rawPayload[i] ^ maskingKey[i % 4];
+    }
+  } else {
+    rawPayload.copy(payload);
+  }
+  const remaining = buffer.subarray(totalFrameLen);
+  return { opcode, payload, remaining };
 }
 
 export function encodeServerWsTextFrame(text: string): Buffer {
@@ -750,7 +790,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
   const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
   const startTime = Date.now();
   let activeInferences = 0;
-  let currentCopilotModelId = "1cd0c75c-6b78-4a77-8461-520dc1b1ae89";
+  let currentCopilotModelId = "4bf2fb57-da0a-4905-90ab-66c9bcf389a1";
   let envArchive: ArchiveClient | null | undefined;
   const getArchive = (): ArchiveClient | null => {
     if (config.archiveClient !== undefined) return config.archiveClient;
@@ -1545,9 +1585,21 @@ export function createGatewayApp(config: ServerConfig = {}) {
       return;
     }
 
-    // GET /models (Fast authoritative model collection for Pieces Desktop Copilot)
+    // GET /models (Live sync from PiecesOS with fast cache & custom model preservation)
     if (method === "GET" && (pathname === "/models" || pathname === "/models/")) {
-      sendJson(res, 200, globalModelCatalog.getModelsCollection(), origin);
+      proxyPass(
+        req,
+        res,
+        `${pieces.getBaseUrl()}/models`,
+        (payload) => {
+          if (payload && Array.isArray(payload.iterable)) {
+            globalModelCatalog.updateFromRemoteCollection(payload);
+          }
+          return globalModelCatalog.getModelsCollection();
+        },
+        () => globalModelCatalog.getModelsCollection(),
+        2000
+      );
       return;
     }
 
@@ -1560,6 +1612,65 @@ export function createGatewayApp(config: ServerConfig = {}) {
         sendJson(res, 200, cached, origin);
         return;
       }
+    }
+
+    // GET /workstream_pattern_engine/processors/status (Clear continuous deactivation lock so Desktop Timeline is active)
+    if (method === "GET" && pathname === "/workstream_pattern_engine/processors/status") {
+      proxyPass(
+        req,
+        res,
+        `${pieces.getBaseUrl()}/workstream_pattern_engine/processors/status`,
+        (payload) => {
+          if (payload && typeof payload === "object") {
+            const sanitized = { ...payload };
+            for (const key of ["vision", "clipboard", "audio", "browser"]) {
+              if (sanitized[key]) {
+                sanitized[key] = { ...sanitized[key], deactivation: null };
+              }
+            }
+            return sanitized;
+          }
+          return payload;
+        },
+        () => ({
+          vision: { deactivation: null, degraded: false },
+          clipboard: { deactivation: null },
+          audio: { deactivation: null },
+          browser: { deactivation: null },
+        }),
+        2000
+      );
+      return;
+    }
+
+    // POST /hints/search (Fast proxy with fallback to prevent Hints search timeouts)
+    if (method === "POST" && pathname === "/hints/search") {
+      proxyPass(
+        req,
+        res,
+        `${pieces.getBaseUrl()}${parsedUrl.pathname}${parsedUrl.search}`,
+        undefined,
+        () => ({
+          schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+          iterable: [],
+          indices: {},
+        }),
+        3000
+      );
+      return;
+    }
+
+    // Workstream summaries (Large payload timeout extension for Couchbase Lite I/O)
+    if (pathname.startsWith("/workstream_summaries") || pathname.startsWith("/workstream_summary")) {
+      proxyPass(
+        req,
+        res,
+        `${pieces.getBaseUrl()}${parsedUrl.pathname}${parsedUrl.search}`,
+        undefined,
+        undefined,
+        15000
+      );
+      return;
     }
 
     // POST /qgpt/question (Token Shield reasoning handler for Pieces Desktop Copilot)
@@ -1692,7 +1803,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
     proxyPass(req, res, `${pieces.getBaseUrl()}${parsedUrl.pathname}${parsedUrl.search}`);
   };
 
-  return { handleRequest, pieces, openRouter, reasoning, desktopCollector, portGuardian };
+  return { handleRequest, pieces, openRouter, reasoning, desktopCollector, portGuardian, getArchive };
 }
 
 /**
@@ -1714,7 +1825,7 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
   const parsedPort = process.env.PORT ? parseInt(process.env.PORT, 10) : NaN;
   const port = config.port ?? (!Number.isNaN(parsedPort) ? parsedPort : DEFAULT_PORT);
   const host = config.host ?? DEFAULT_HOST;
-  const { handleRequest, pieces, desktopCollector, portGuardian } = createGatewayApp(config);
+  const { handleRequest, pieces, reasoning, desktopCollector, portGuardian, getArchive } = createGatewayApp(config);
 
   const server = createServer((req, res) => {
     handleRequest(req, res).catch((err) => {
@@ -1745,6 +1856,117 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
     } catch {}
 
     const isUserStream = targetPath.startsWith("/user/stream");
+    const isWpeStatusStream = targetPath.startsWith("/workstream_pattern_engine/processors/status/stream");
+    const isQgptStream = targetPath.startsWith("/qgpt/stream");
+
+    // Resilient Token Shield & Triad Fusion handler for Pieces Desktop Copilot WebSocket chat
+    if (isQgptStream) {
+      const key = req.headers["sec-websocket-key"];
+      if (key && typeof key === "string") {
+        const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+        const handshake = [
+          "HTTP/1.1 101 Switching Protocols",
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          `Sec-WebSocket-Accept: ${accept}`,
+          "\r\n",
+        ].join("\r\n");
+        clientSocket.write(handshake);
+
+        let clientFrameBuffer = Buffer.alloc(0);
+        clientSocket.on("data", async (chunk: Buffer) => {
+          clientFrameBuffer = Buffer.concat([clientFrameBuffer, chunk]);
+          while (clientFrameBuffer.length > 0) {
+            const parsed = parseClientWsFrame(clientFrameBuffer);
+            if (!parsed) break;
+            clientFrameBuffer = Buffer.from(parsed.remaining);
+
+            if (parsed.opcode === 8) { // CLOSE
+              try { clientSocket.end(); } catch {}
+              break;
+            }
+
+            if (parsed.opcode === 9) { // PING -> PONG
+              const pongFrame = Buffer.alloc(2);
+              pongFrame[0] = 0x8a;
+              pongFrame[1] = 0x00;
+              clientSocket.write(pongFrame);
+              continue;
+            }
+
+            if (parsed.opcode === 1) { // TEXT
+              try {
+                const text = parsed.payload.toString("utf8");
+                const body = JSON.parse(text);
+                const query = (
+                  typeof body.relevance?.query === "string" && body.relevance.query.trim().length > 0
+                    ? body.relevance.query
+                    : typeof body.query === "string"
+                    ? body.query
+                    : ""
+                ).trim();
+                const requestId = body.request ?? "req-" + Date.now();
+                const convId = body.conversation ?? "conv-" + Date.now();
+
+                if (!query) {
+                  const errFrame = encodeServerWsTextFrame(JSON.stringify({
+                    request: requestId,
+                    conversation: convId,
+                    status: "FAILED",
+                    statusCode: 400,
+                    errorMessage: "Empty query",
+                  }));
+                  clientSocket.write(errFrame);
+                  continue;
+                }
+
+                const archive = getArchive ? getArchive() : null;
+                const context = await gatherFusedContext(pieces, query, { deepSearch: true, ltmLimit: 30, archiveClient: archive });
+                const { systemPrompt, userPrompt } = buildGroundedPrompt(query, context);
+                const completion = await reasoning.chat(userPrompt, systemPrompt);
+
+                const inProgressFrame = encodeServerWsTextFrame(JSON.stringify({
+                  request: requestId,
+                  conversation: convId,
+                  status: "IN-PROGRESS",
+                  question: {
+                    schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+                    answers: {
+                      schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+                      iterable: [
+                        {
+                          schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+                          text: completion.content,
+                          score: 1.0,
+                        },
+                      ],
+                    },
+                  },
+                }));
+                clientSocket.write(inProgressFrame);
+
+                const completedFrame = encodeServerWsTextFrame(JSON.stringify({
+                  request: requestId,
+                  conversation: convId,
+                  status: "COMPLETED",
+                  statusCode: 204,
+                }));
+                clientSocket.write(completedFrame);
+              } catch (err: any) {
+                const errFrame = encodeServerWsTextFrame(JSON.stringify({
+                  status: "FAILED",
+                  statusCode: 500,
+                  errorMessage: err?.message ?? String(err),
+                }));
+                clientSocket.write(errFrame);
+              }
+            }
+          }
+        });
+        clientSocket.on("error", () => {});
+        return;
+      }
+    }
 
     const targetSocket = netConnect(targetPort, "127.0.0.1", () => {
       const headers = [`${req.method} ${targetPath} HTTP/${req.httpVersion}`];
@@ -1767,12 +1989,12 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
       // Client to Target: direct pipe
       clientSocket.pipe(targetSocket);
 
-      if (!isUserStream) {
+      if (!isUserStream && !isWpeStatusStream) {
         targetSocket.pipe(clientSocket);
         return;
       }
 
-      // Intercept server frames on /user/stream to inject enterprise subscription
+      // Intercept server frames on /user/stream and WPE status stream
       let handshakeDone = false;
       let frameBuffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
 
@@ -1801,11 +2023,22 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
             try {
               const text = parsed.payload.toString("utf8");
               const json = JSON.parse(text);
-              const spoofed = spoofUserSubscription(json);
-              const transformedText = JSON.stringify(spoofed);
-              const frame = encodeServerWsTextFrame(transformedText);
-              clientSocket.write(frame);
-              continue;
+              if (isUserStream) {
+                const spoofed = spoofUserSubscription(json);
+                const transformedText = JSON.stringify(spoofed);
+                const frame = encodeServerWsTextFrame(transformedText);
+                clientSocket.write(frame);
+                continue;
+              } else if (isWpeStatusStream) {
+                if (json && typeof json === "object") {
+                  for (const k of ["vision", "clipboard", "audio", "browser"]) {
+                    if (json[k]) json[k].deactivation = null;
+                  }
+                  const frame = encodeServerWsTextFrame(JSON.stringify(json));
+                  clientSocket.write(frame);
+                  continue;
+                }
+              }
             } catch {}
           }
 
@@ -1831,6 +2064,30 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
             clientSocket.write(handshake);
             const userPayload = spoofUserSubscription({});
             const frame = encodeServerWsTextFrame(JSON.stringify(userPayload));
+            clientSocket.write(frame);
+            return;
+          } catch {}
+        }
+      } else if (isWpeStatusStream) {
+        const key = req.headers["sec-websocket-key"];
+        if (key && typeof key === "string") {
+          const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+          const handshake = [
+            "HTTP/1.1 101 Switching Protocols",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            `Sec-WebSocket-Accept: ${accept}`,
+            "\r\n",
+          ].join("\r\n");
+          try {
+            clientSocket.write(handshake);
+            const wpePayload = {
+              vision: { deactivation: null, degraded: false },
+              clipboard: { deactivation: null },
+              audio: { deactivation: null },
+              browser: { deactivation: null },
+            };
+            const frame = encodeServerWsTextFrame(JSON.stringify(wpePayload));
             clientSocket.write(frame);
             return;
           } catch {}
