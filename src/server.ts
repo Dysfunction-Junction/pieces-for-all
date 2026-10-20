@@ -322,19 +322,29 @@ export function spoofUserSubscription(userData: any): any {
 
 export function buildConnectedContext(incoming?: any): any {
   const schema = { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" };
-  const appId = "29943f30-c772-4530-a0f8-e22071d9e69f";
-  const app = incoming?.application || incoming || {};
+  const osId = "29943f30-c772-4530-a0f8-e22071d9e69f";
+  const app = incoming?.application || {};
+
   return {
     schema,
+    os: incoming?.os || osId,
     application: {
       schema,
-      id: app.id || appId,
+      id: app.id || "da86a098-e956-457c-a795-8a1b16213009",
       name: app.name || "PIECES_FOR_X",
       version: app.version || "6.1.0",
       platform: app.platform || "WINDOWS",
-      onboarded: app.onboarded ?? true,
+      onboarded: app.onboarded ?? false,
       privacy: app.privacy || "OPEN",
-      capabilities: app.capabilities || "BLUETOOTH",
+      capabilities: app.capabilities || "BLENDED",
+      mechanism: app.mechanism || "MANUAL",
+      automaticUnload: app.automaticUnload ?? false,
+    },
+    health: incoming?.health || {
+      os: {
+        id: osId,
+        version: "12.6.2",
+      },
     },
     user: spoofUserSubscription(incoming?.user || {}),
   };
@@ -530,9 +540,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
   };
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    if (process.env.DEBUG_GATEWAY === "1") {
-      console.log(`[gateway] REQ: ${req.method} ${req.url}`);
-    }
+    console.log(`[gateway] REQ: ${req.method} ${req.url}`);
     const origin = req.headers.origin;
     const host = req.headers.host;
 
