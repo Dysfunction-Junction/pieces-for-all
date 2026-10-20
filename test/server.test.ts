@@ -1411,3 +1411,35 @@ test("Server /models and /model/:id - returns authoritative model collection and
     srv.close();
   }
 });
+
+test("Server /user/token/metadata and /entities - fast authentication endpoints prevent trial screen", async () => {
+  const app = createGatewayApp({});
+  const srv = createServer(app.handleRequest);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    const metaRes = await makeLocalRequest(srv, {
+      method: "GET",
+      path: "/user/token/metadata",
+    });
+    assert.equal(metaRes.status, 200);
+    assert.equal(metaRes.body.metadata.global_id, "a5a2953d-0bd2-4b59-a10c-208e65d7d29e");
+
+    const featResPost = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/user/has_feature_access",
+    });
+    assert.equal(featResPost.status, 200);
+    assert.equal(featResPost.body.canUse, true);
+    assert.equal(featResPost.body.isEnterpriseUser, true);
+
+    const featResGet = await makeLocalRequest(srv, {
+      method: "GET",
+      path: "/user/has_feature_access",
+    });
+    assert.equal(featResGet.status, 200);
+    assert.equal(featResGet.body.canUse, true);
+    assert.equal(featResGet.body.isEnterpriseUser, true);
+  } finally {
+    srv.close();
+  }
+});

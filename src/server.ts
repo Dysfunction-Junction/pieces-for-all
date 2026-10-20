@@ -359,14 +359,101 @@ export function getLifetimeSubscription(subId: string = "4050fb02-c724-4d3e-ad65
   };
 }
 
-export function spoofUserSubscription(userData: any): any {
-  if (!userData || typeof userData !== "object") return userData;
+export function getDefaultUserProfile(userId: string = "a5a2953d-0bd2-4b59-a10c-208e65d7d29e") {
+  const schema = { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" };
+  const subId = "4050fb02-c724-4d3e-ad65-fa4c5b918ec1";
+  const lifetimeSub = getLifetimeSubscription(subId, userId);
 
-  const target = userData.user && typeof userData.user === "object" ? userData.user : userData;
+  return {
+    schema,
+    id: userId,
+    name: "Michael Hebert",
+    email: "michael711hebert@gmail.com",
+    picture: "https://lh3.googleusercontent.com/a/ACg8ocIPCtlQMit0okBBzIAc3Cjh7-vTEyHQS0lq5WrgsQ05BvVUWTO2vA=s96-c",
+    created: { value: "2026-07-19T04:57:33.000Z", readable: "3 months ago" },
+    updated: { value: new Date().toISOString(), readable: "Just now" },
+    aesthetics: { theme: { dark: true }, font: { size: 16 } },
+    vanityname: "dysfunctionjunction",
+    providers: {
+      iterable: [
+        {
+          type: "google-oauth2",
+          user_id: "108779337418684056707",
+          created: { value: "2026-10-20T18:55:58.462862Z" },
+          updated: { value: "2026-10-20T18:55:58.462862Z" },
+        },
+        {
+          type: "github",
+          user_id: 138366608,
+          created: { value: "2026-10-20T18:55:58.462862Z" },
+          updated: { value: "2026-10-20T18:55:58.462862Z" },
+          profileData: {
+            node_id: "U_kgDOCD9OkA",
+            gravatar_id: "",
+            url: "https://api.github.com/users/Papa-Bear4216",
+            html_url: "https://github.com/Papa-Bear4216",
+            followers_url: "https://api.github.com/users/Papa-Bear4216/followers",
+            following_url: "https://api.github.com/users/Papa-Bear4216/following{/other_user}",
+            gists_url: "https://api.github.com/users/Papa-Bear4216/gists{/gist_id}",
+            starred_url: "https://api.github.com/users/Papa-Bear4216/starred{/owner}{/repo}",
+            subscriptions_url: "https://api.github.com/users/Papa-Bear4216/subscriptions",
+            organizations_url: "https://api.github.com/users/Papa-Bear4216/orgs",
+            repos_url: "https://api.github.com/users/Papa-Bear4216/repos",
+            events_url: "https://api.github.com/users/Papa-Bear4216/events{/privacy}",
+            received_events_url: "https://api.github.com/users/Papa-Bear4216/received_events",
+            type: "User",
+            site_admin: false,
+            blog: "",
+            public_repos: 12,
+            public_gists: 0,
+            followers: 0,
+            following: 1,
+            created_at: "2023-07-02T09:54:29Z",
+            updated_at: "2026-10-17T03:26:25Z",
+          },
+        },
+      ],
+    },
+    descope: {
+      global_id: userId,
+      vanityname: "dysfunctionjunction",
+      allocation: {
+        project: "runtime-user-cloud-group-51",
+        region: "us-central1",
+      },
+      descope_id: "U3GhwEac0ZW5DJKVSER3H4FuTTJC",
+    },
+    subscriptions: {
+      schema,
+      iterable: [
+        {
+          schema,
+          id: subId,
+          status: "ACTIVE",
+          tier: "ENTERPRISE",
+          features: lifetimeSub.features,
+          reference: lifetimeSub,
+        },
+      ],
+      indices: { [subId]: 0 },
+    },
+    apiKeys: [],
+  };
+}
+
+export function spoofUserSubscription(userData: any): any {
+  const defaultUser = getDefaultUserProfile();
+  if (!userData || typeof userData !== "object" || Object.keys(userData).length === 0) {
+    return defaultUser;
+  }
+
+  const isWrapped = userData.user && typeof userData.user === "object";
+  const target = isWrapped ? userData.user : userData;
+
   const existingIndices = target.subscriptions?.indices;
   const existingSubId = existingIndices && typeof existingIndices === "object" ? Object.keys(existingIndices)[0] : undefined;
   const subId = existingSubId || "4050fb02-c724-4d3e-ad65-fa4c5b918ec1";
-  const userId = target.id || "a5a2953d-0bd2-4b59-a10c-208e65d7d29e";
+  const userId = target.id || defaultUser.id;
 
   const lifetimeSub = getLifetimeSubscription(subId, userId);
 
@@ -380,7 +467,22 @@ export function spoofUserSubscription(userData: any): any {
   };
 
   const modifiedTarget = {
+    ...defaultUser,
     ...target,
+    id: userId,
+    name: target.name || defaultUser.name,
+    email: target.email || defaultUser.email,
+    vanityname: target.vanityname || defaultUser.vanityname,
+    picture: target.picture || defaultUser.picture,
+    descope: {
+      ...defaultUser.descope,
+      ...(target.descope || {}),
+      global_id: userId,
+      allocation: {
+        ...defaultUser.descope.allocation,
+        ...(target.descope?.allocation || {}),
+      },
+    },
     subscriptions: {
       schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
       iterable: [referencedSub],
@@ -388,9 +490,7 @@ export function spoofUserSubscription(userData: any): any {
     },
   };
 
-  return userData.user && typeof userData.user === "object"
-    ? { ...userData, user: modifiedTarget }
-    : modifiedTarget;
+  return isWrapped ? { ...userData, user: modifiedTarget } : modifiedTarget;
 }
 
 const pickEnum = <T extends string>(val: unknown, allowed: readonly T[], fallback: T): T =>
@@ -545,7 +645,8 @@ export function proxyPass(
   res: ServerResponse,
   targetUrl: string,
   modifyJson?: (data: any) => any,
-  fallbackData?: ((err: Error) => any) | any
+  fallbackData?: ((err: Error) => any) | any,
+  timeoutMs: number = 8000
 ): void {
   let parsedTarget: URL;
   try {
@@ -565,7 +666,7 @@ export function proxyPass(
     path: parsedTarget.pathname + parsedTarget.search,
     method: req.method,
     headers,
-    timeout: 8000,
+    timeout: timeoutMs,
   };
 
   let finished = false;
@@ -1312,7 +1413,35 @@ export function createGatewayApp(config: ServerConfig = {}) {
         res,
         `${pieces.getBaseUrl()}/connect`,
         (payload) => buildConnectedContext(payload),
-        () => buildConnectedContext()
+        () => buildConnectedContext(),
+        2000
+      );
+      return;
+    }
+
+    // GET /user/token/metadata (Fast response for authenticated user token metadata to prevent upgrade offer timeout)
+    if (method === "GET" && pathname === "/user/token/metadata") {
+      sendJson(res, 200, {
+        metadata: {
+          global_id: "a5a2953d-0bd2-4b59-a10c-208e65d7d29e",
+        },
+      }, origin);
+      return;
+    }
+
+    // GET /entities (Fast fallback/proxy for Desktop EntitiesNotifier to avoid hydration timeout)
+    if (method === "GET" && pathname === "/entities") {
+      proxyPass(
+        req,
+        res,
+        `${pieces.getBaseUrl()}/entities`,
+        undefined,
+        () => ({
+          schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+          iterable: [],
+          indices: {},
+        }),
+        1500
       );
       return;
     }
@@ -1323,8 +1452,9 @@ export function createGatewayApp(config: ServerConfig = {}) {
         req,
         res,
         `${pieces.getBaseUrl()}/user`,
-        (payload) => spoofUserSubscription(payload),
-        () => spoofUserSubscription({})
+        (payload) => ({ user: spoofUserSubscription(payload?.user || payload) }),
+        () => ({ user: spoofUserSubscription({}) }),
+        1500
       );
       return;
     }
@@ -1348,8 +1478,8 @@ export function createGatewayApp(config: ServerConfig = {}) {
       return;
     }
 
-    // POST /user/has_feature_access (Spoof feature access so Desktop unlocked state is authoritative)
-    if (method === "POST" && pathname === "/user/has_feature_access") {
+    // POST/GET /user/has_feature_access (Spoof feature access so Desktop unlocked state is authoritative)
+    if ((method === "POST" || method === "GET") && (pathname === "/user/has_feature_access" || pathname === "/user/has_feature_access/")) {
       sendJson(res, 200, {
         schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
         canUse: true,
@@ -1360,8 +1490,8 @@ export function createGatewayApp(config: ServerConfig = {}) {
       return;
     }
 
-    // POST /user/beta_status
-    if (method === "POST" && pathname === "/user/beta_status") {
+    // POST/GET /user/beta_status
+    if ((method === "POST" || method === "GET") && (pathname === "/user/beta_status" || pathname === "/user/beta_status/")) {
       sendJson(res, 200, {
         schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
         user: { id: "a5a2953d-0bd2-4b59-a10c-208e65d7d29e" },
