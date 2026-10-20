@@ -11,10 +11,10 @@
 
 export const DEFAULT_PIECES_BASE_URL = "http://127.0.0.1:39300";
 export const DEFAULT_TIMEOUT_MS = 5000;
-export const MAX_ASSET_SNIPPETS = 5;
-export const MAX_EVENT_SNIPPETS = 7;
-export const MAX_SUMMARY_SNIPPETS = 4;
-export const MAX_SNIPPET_CHARS = 500;
+export const MAX_ASSET_SNIPPETS = parseInt(process.env.MAX_ASSET_SNIPPETS ?? "15", 10);
+export const MAX_EVENT_SNIPPETS = parseInt(process.env.MAX_EVENT_SNIPPETS ?? "20", 10);
+export const MAX_SUMMARY_SNIPPETS = parseInt(process.env.MAX_SUMMARY_SNIPPETS ?? "10", 10);
+export const MAX_SNIPPET_CHARS = parseInt(process.env.MAX_SNIPPET_CHARS ?? "3000", 10);
 
 export interface PiecesClientOptions {
   baseUrl?: string;
@@ -422,7 +422,7 @@ export class PiecesClient {
     }
 
     try {
-      const windowSize = 12;
+      const windowSize = Math.min(Math.max(limit * 2, 25), 60);
       let idRes: Response;
       try {
         idRes = await this.request(
@@ -434,7 +434,7 @@ export class PiecesClient {
         if (options.signal?.aborted) throw firstErr;
         // Retry once with a smaller window if cold timeout occurred
         idRes = await this.request(
-          `/workstream_events/identifiers?limit=6`,
+          `/workstream_events/identifiers?limit=15`,
           { signal: options.signal },
           12000
         );
@@ -925,11 +925,9 @@ export class PiecesClient {
       };
     }
 
-    // Full-library asset and summary search stalls PiecesOS 12.6.2 on a real
-    // long-term memory database (the request keeps running after the client
-    // gives up and can crash os_server). Recent workstream events are bounded
-    // and are the default context. Set deepSearch to also query assets/summaries.
-    const deepSearch = options.deepSearch === true;
+    // Full-library asset and summary search with bounded timeouts.
+    // Enabled by default for rich memory grounding; can be explicitly disabled via deepSearch: false.
+    const deepSearch = options.deepSearch !== false;
     const skipped: SourceRetrievalResult = { status: "skipped", snippets: [] };
     const [assetsResult, eventsResult, summariesResult] = await Promise.all([
       deepSearch ? this.searchAssets(query, MAX_ASSET_SNIPPETS, options) : Promise.resolve(skipped),

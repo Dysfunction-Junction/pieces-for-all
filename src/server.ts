@@ -43,6 +43,7 @@ import { localLTM } from "./local-ltm.js";
 import { ArchiveClient } from "./archive-client.js";
 import { DesktopCollector } from "./desktop-collector.js";
 import { PortGuardian } from "./port-guardian.js";
+import { globalModelCatalog } from "./models-catalog.js";
 
 function safeCompareTokens(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
@@ -163,15 +164,15 @@ function isHostAllowed(hostHeader: string | undefined): boolean {
 }
 
 export function buildGroundedPrompt(query: string, context: ContextResult): { systemPrompt: string; userPrompt: string } {
-  if (context.piecesAvailable && context.snippets.length > 0) {
+  if (context.snippets.length > 0) {
     const systemPrompt = [
-      "You are a helpful assistant answering the user's question using their personal PiecesOS local memory.",
+      "You are a helpful assistant answering the user's question using their personal PiecesOS local memory and long-term knowledge base.",
       "Ground your response in the provided notes and cite the source note titles or numbers when referencing facts.",
       "If the notes do not contain enough information to fully answer the question, state that clearly before providing any supplementary knowledge.",
     ].join(" ");
 
     const userPrompt = [
-      "=== Context Notes from PiecesOS Memory ===",
+      "=== Context Notes from Personal Memory ===",
       context.formattedNotes,
       "=== End Notes ===",
       "",
@@ -197,6 +198,78 @@ export function buildGroundedPrompt(query: string, context: ContextResult): { sy
 
   const userPrompt = `Question: ${query}`;
   return { systemPrompt, userPrompt };
+}
+
+export async function gatherFusedContext(
+  pieces: PiecesClient,
+  query: string,
+  options: { signal?: AbortSignal; deepSearch?: boolean; ltmLimit?: number; archiveClient?: ArchiveClient | null } = {}
+): Promise<ContextResult> {
+  const signal = options.signal ?? AbortSignal.timeout(30_000);
+  const ltmLimit = options.ltmLimit ?? 15;
+
+  const [piecesResult, ltmMatches, archiveResult] = await Promise.all([
+    pieces.gatherContext(query, { signal, deepSearch: options.deepSearch ?? true }).catch(() => null),
+    localLTM.searchMemoriesHybrid(query, ltmLimit).catch(() => []),
+    options.archiveClient ? options.archiveClient.search(query, 5).catch(() => null) : Promise.resolve(null),
+  ]);
+
+  const piecesSnippets = piecesResult?.snippets ?? [];
+  const ltmSnippets: ContextSnippet[] = ltmMatches.map((m) => ({
+    source: "summary" as const,
+    title: `Local Memory: ${m.title}`,
+    content: m.body,
+    timestamp: m.createdAt,
+    relevanceScore: m.score,
+  }));
+  const archiveSnippets: ContextSnippet[] = (archiveResult && archiveResult.available ? archiveResult.hits : []).map((a) => ({
+    source: "summary" as const,
+    title: `Archive: ${a.title}`,
+    content: a.snippet,
+    timestamp: a.ts ? new Date(a.ts).toISOString() : undefined,
+    relevanceScore: a.score,
+  }));
+
+  const combined = [...piecesSnippets, ...ltmSnippets, ...archiveSnippets];
+  const seen = new Set<string>();
+  const deduplicated: ContextSnippet[] = [];
+
+  for (const snip of combined) {
+    const key = (snip.title + "::" + snip.content.slice(0, 100)).toLowerCase().trim();
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduplicated.push(snip);
+    }
+  }
+
+  deduplicated.sort((a, b) => {
+    const scoreDiff = (b.relevanceScore ?? 0) - (a.relevanceScore ?? 0);
+    if (scoreDiff !== 0) return scoreDiff;
+    return (b.timestamp ?? "").localeCompare(a.timestamp ?? "");
+  });
+
+  const formattedNotes = deduplicated.length > 0
+    ? deduplicated
+        .map((s, idx) => {
+          const dateStr = s.timestamp ? ` (${s.timestamp})` : "";
+          return `[${idx + 1}] ${s.title}${dateStr}:\n${s.content}`;
+        })
+        .join("\n\n")
+    : (piecesResult?.formattedNotes ?? "No matching records found in local memory for this query.");
+
+  return {
+    snippets: deduplicated,
+    piecesAvailable: piecesResult?.piecesAvailable ?? false,
+    retrievalStatus: deduplicated.length > 0 ? "ok" : (piecesResult?.retrievalStatus ?? "ok"),
+    totalFound: deduplicated.length,
+    sourcesStatus: piecesResult?.sourcesStatus ?? {
+      assets: { status: "skipped", count: 0 },
+      events: { status: "skipped", count: 0 },
+      summaries: { status: "skipped", count: 0 },
+    },
+    formattedNotes,
+    errors: piecesResult?.errors,
+  };
 }
 
 function missingReasoningPayload(reasoning: ReasoningClient): { error: string; code: string } {
@@ -467,23 +540,27 @@ export function proxyPass(
     return;
   }
 
+  const headers = { ...req.headers };
+  headers.host = `${parsedTarget.hostname}:${parsedTarget.port || 80}`;
+  headers.connection = "close";
+
   const options = {
     hostname: parsedTarget.hostname,
     port: parsedTarget.port ? parseInt(parsedTarget.port, 10) : 80,
     path: parsedTarget.pathname + parsedTarget.search,
     method: req.method,
-    headers: {
-      ...req.headers,
-      host: `${parsedTarget.hostname}:${parsedTarget.port || 80}`,
-    },
+    headers,
+    timeout: 8000,
   };
 
+  let finished = false;
   const proxyReq = httpRequest(options, (proxyRes) => {
     const contentType = proxyRes.headers["content-type"] ?? "";
     if (modifyJson && contentType.includes("application/json")) {
       const chunks: Buffer[] = [];
       proxyRes.on("data", (chunk) => chunks.push(chunk));
       proxyRes.on("end", () => {
+        finished = true;
         try {
           const raw = Buffer.concat(chunks).toString("utf8");
           const parsed = JSON.parse(raw);
@@ -504,10 +581,25 @@ export function proxyPass(
     }
 
     res.writeHead(proxyRes.statusCode ?? 200, proxyRes.headers);
+    proxyRes.on("end", () => {
+      finished = true;
+    });
     proxyRes.pipe(res);
   });
 
+  proxyReq.on("timeout", () => {
+    proxyReq.destroy(new Error("Upstream PiecesOS request timed out"));
+  });
+
+  const onResClose = () => {
+    if (!finished) {
+      proxyReq.destroy();
+    }
+  };
+  res.on("close", onResClose);
+
   proxyReq.on("error", (err) => {
+    finished = true;
     if (!res.headersSent) {
       if (fallbackData !== undefined) {
         try {
@@ -1042,31 +1134,12 @@ export function createGatewayApp(config: ServerConfig = {}) {
         // Indexed searches are bounded, but a cold PiecesOS library can still take
         // several seconds. Leave room for that plus the OpenRouter round trip.
         const ctxSignal = combineSignals([abortController.signal, AbortSignal.timeout(30_000)]);
-        let context = await pieces.gatherContext(query.trim(), { signal: ctxSignal });
-
-        // If PiecesOS returned no matching snippets, fall back to localLTM memories
-        // so the response remains grounded in user context instead of giving up.
-        if (context.snippets.length === 0) {
-          try {
-            const ltmMatches = await localLTM.searchMemoriesHybrid(query.trim(), 5);
-            if (ltmMatches.length > 0) {
-              const snippets: ContextSnippet[] = ltmMatches.map((m) => ({
-                source: "summary" as const,
-                title: `Local Memory: ${m.title}`,
-                content: m.body,
-                timestamp: m.createdAt,
-                relevanceScore: m.score,
-              }));
-              context = {
-                ...context,
-                snippets,
-                totalFound: snippets.length,
-                formattedNotes: snippets.map((s, idx) => `[${idx + 1}] ${s.title}:\n${s.content}`).join("\n\n"),
-                retrievalStatus: "ok",
-              };
-            }
-          } catch {}
-        }
+        const context = await gatherFusedContext(pieces, query.trim(), {
+          signal: ctxSignal,
+          deepSearch: true,
+          ltmLimit: 15,
+          archiveClient: envArchive,
+        });
 
         // Prepare prompts for OpenRouter
         const { systemPrompt, userPrompt } = buildGroundedPrompt(query.trim(), context);
@@ -1327,6 +1400,23 @@ export function createGatewayApp(config: ServerConfig = {}) {
       return;
     }
 
+    // GET /models (Fast authoritative model collection for Pieces Desktop Copilot)
+    if (method === "GET" && (pathname === "/models" || pathname === "/models/")) {
+      sendJson(res, 200, globalModelCatalog.getModelsCollection(), origin);
+      return;
+    }
+
+    // GET /model/:id (Fast authoritative model lookup for Pieces Desktop Copilot)
+    const singleModelMatch = pathname.match(/^\/model\/([a-f0-9\-]+)$/i);
+    if (method === "GET" && singleModelMatch) {
+      const modelId = singleModelMatch[1];
+      const cached = globalModelCatalog.getModel(modelId);
+      if (cached) {
+        sendJson(res, 200, cached, origin);
+        return;
+      }
+    }
+
     // POST /qgpt/question (Token Shield reasoning handler for Pieces Desktop Copilot)
     if (method === "POST" && pathname === "/qgpt/question") {
       let raw = "";
@@ -1358,7 +1448,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
       }
 
       try {
-        const context = await pieces.gatherContext(query);
+        const context = await gatherFusedContext(pieces, query, { deepSearch: true, ltmLimit: 15, archiveClient: envArchive });
         const { systemPrompt, userPrompt } = buildGroundedPrompt(query, context);
         const completion = await reasoning.chat(userPrompt, systemPrompt);
 
@@ -1415,7 +1505,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
       });
 
       try {
-        const context = await pieces.gatherContext(query);
+        const context = await gatherFusedContext(pieces, query, { deepSearch: true, ltmLimit: 15, archiveClient: envArchive });
         const { systemPrompt, userPrompt } = buildGroundedPrompt(query, context);
         const completion = await reasoning.chat(userPrompt, systemPrompt);
 

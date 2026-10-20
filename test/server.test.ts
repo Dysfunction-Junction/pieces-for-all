@@ -1382,3 +1382,32 @@ test("buildConnectedContext - contract invariants, null-safety, and enum coercio
   assert.equal(ctxFlat.application.capabilities, "CLOUD");
   assert.equal(ctxFlat.application.onboarded, true);
 });
+
+test("Server /models and /model/:id - returns authoritative model collection and details", async () => {
+  const app = createGatewayApp({});
+  const srv = createServer(app.handleRequest);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    const res = await makeLocalRequest(srv, {
+      method: "GET",
+      path: "/models",
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.schema.migration, 24);
+    assert.ok(Array.isArray(res.body.iterable));
+    assert.ok(res.body.iterable.length >= 8);
+
+    // Test specific model lookup
+    const modelId = "4bf2fb57-da0a-4905-90ab-66c9bcf389a1";
+    const singleRes = await makeLocalRequest(srv, {
+      method: "GET",
+      path: `/model/${modelId}`,
+    });
+    assert.equal(singleRes.status, 200);
+    assert.equal(singleRes.body.id, modelId);
+    assert.equal(singleRes.body.name, "Gemini-2.5 Flash Chat Model");
+    assert.equal(singleRes.body.usage, "CODE_CONVERSATION");
+  } finally {
+    srv.close();
+  }
+});
