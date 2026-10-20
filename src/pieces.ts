@@ -520,6 +520,111 @@ export class PiecesClient {
   }
 
   /**
+   * Fetch recent workstream events directly for UI display.
+   */
+  async fetchRecentEvents(limit = 10, options: { signal?: AbortSignal } = {}): Promise<Array<{ id: string; readable: string; timestamp?: string }>> {
+    if (options.signal?.aborted) return [];
+    try {
+      const windowSize = Math.min(Math.max(limit, 1), 30);
+      const idRes = await this.request(
+        `/workstream_events/identifiers?limit=${windowSize}`,
+        { signal: options.signal },
+        8000
+      );
+      if (!idRes.ok) return [];
+      let iterable: WorkstreamEvent[] = readIterable(await idRes.json());
+      const alreadyHasText = iterable.some((event) => typeof event.readable === "string" && event.readable.trim().length > 0);
+      if (!alreadyHasText) {
+        const ids = iterable
+          .map((e) => e.id)
+          .filter((id): id is string => typeof id === "string" && id.length > 0)
+          .slice(0, windowSize);
+        if (ids.length === 0) return [];
+        const batchRes = await this.request(
+          "/workstream_events/batch/fetch?transferables=false",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ workstreamEvents: { iterable: ids.map((id) => ({ id })) } }),
+            signal: options.signal,
+          },
+          8000
+        );
+        if (batchRes.ok) {
+          iterable = readIterable(await batchRes.json());
+        }
+      }
+      return iterable
+        .filter((e) => typeof e.readable === "string" && e.readable.trim().length > 0)
+        .slice(0, limit)
+        .map((e) => ({
+          id: e.id ?? "",
+          readable: e.readable ?? "",
+          timestamp: e.updated?.value ?? e.created?.value,
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * List recent assets for UI exploration.
+   */
+  async listRecentAssets(limit = 10, options: { signal?: AbortSignal } = {}): Promise<Array<{ id: string; name: string; timestamp?: string; excerpt?: string; language?: string }>> {
+    if (options.signal?.aborted) return [];
+    try {
+      const count = Math.min(Math.max(limit, 1), 20);
+      const idRes = await this.request(
+        `/assets/identifiers?limit=${count}`,
+        { signal: options.signal },
+        8000
+      );
+      if (!idRes.ok) return [];
+      const body = (await idRes.json()) as any;
+      const ids: string[] = (Array.isArray(body?.iterable) ? body.iterable : [])
+        .map((item: any) => item?.id ?? item?.identifier)
+        .filter((id: any): id is string => typeof id === "string" && id.length > 0)
+        .slice(0, count);
+
+      const results: Array<{ id: string; name: string; timestamp?: string; excerpt?: string; language?: string }> = [];
+      for (const id of ids) {
+        if (options.signal?.aborted) break;
+        try {
+          const detailRes = await this.request(`/asset/${encodeURIComponent(id)}?transferables=false`, { signal: options.signal }, 3000);
+          if (!detailRes.ok) continue;
+          const detail = (await detailRes.json()) as any;
+          const name = detail.name ?? "(untitled snippet)";
+          const timestamp = detail.updated?.readable ?? detail.created?.readable;
+          let language = "text";
+          let formatId: string | undefined;
+          if (detail.formats?.iterable?.[0]) {
+            const fmt = detail.formats.iterable[0];
+            formatId = fmt.id;
+            language = fmt.classification?.specific ?? fmt.classification?.generic ?? "text";
+          }
+          let excerpt = "";
+          if (formatId) {
+            try {
+              const fmtRes = await this.request(`/format/${encodeURIComponent(formatId)}`, { signal: options.signal }, 2500);
+              if (fmtRes.ok) {
+                const fmtDetail = (await fmtRes.json()) as any;
+                const raw = fmtDetail.fragment?.string?.raw;
+                if (typeof raw === "string") {
+                  excerpt = raw.slice(0, 300);
+                }
+              }
+            } catch {}
+          }
+          results.push({ id, name, timestamp, excerpt, language });
+        } catch {}
+      }
+      return results;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
    * Search workstream summaries through the indexed search endpoint.
    * GET /workstream_summaries snapshots every summary and stalls a real library.
    */

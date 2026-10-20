@@ -1040,3 +1040,81 @@ test("/mishmash/delegate rejects browser-origin requests when no gateway token i
     srv.close();
   }
 });
+
+test("Server /ui - serves HTML web interface", async () => {
+  const app = createGatewayApp({
+    piecesClient: new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: async () => new Response("ok:test", { status: 200 }) }),
+    openRouterClient: new OpenRouterClient({ apiKey: "test-key" }),
+  });
+  const srv = createServer(app.handleRequest);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    const res = await makeLocalRequest(srv, { method: "GET", path: "/ui" });
+    assert.equal(res.status, 200);
+    assert.ok(String(res.headers["content-type"]).includes("text/html"));
+    assert.ok(typeof res.body === "string" && res.body.includes("Pieces For All"));
+    assert.ok(res.body.includes("Zero-Token MCP Shield"));
+  } finally {
+    srv.close();
+  }
+});
+
+test("Server / - serves HTML when browser sends Accept text/html", async () => {
+  const app = createGatewayApp({
+    piecesClient: new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: async () => new Response("ok:test", { status: 200 }) }),
+    openRouterClient: new OpenRouterClient({ apiKey: "test-key" }),
+  });
+  const srv = createServer(app.handleRequest);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    const res = await makeLocalRequest(srv, {
+      method: "GET",
+      path: "/",
+      headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9" },
+    });
+    assert.equal(res.status, 200);
+    assert.ok(String(res.headers["content-type"]).includes("text/html"));
+    assert.ok(typeof res.body === "string" && res.body.includes("Pieces For All"));
+  } finally {
+    srv.close();
+  }
+});
+
+test("Server /api/providers & /api/provider - inspects catalog and updates provider at runtime", async () => {
+  const openRouter = new OpenRouterClient({ apiKey: "initial-key" });
+  const app = createGatewayApp({
+    piecesClient: new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: async () => new Response("ok:test", { status: 200 }) }),
+    openRouterClient: openRouter,
+  });
+  const srv = createServer(app.handleRequest);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    // 1. Get providers
+    const getRes = await makeLocalRequest(srv, { method: "GET", path: "/api/providers" });
+    assert.equal(getRes.status, 200);
+    assert.ok(Array.isArray(getRes.body.providers));
+    assert.ok(getRes.body.providers.some((p: any) => p.id === "claude"));
+    assert.ok(getRes.body.providers.some((p: any) => p.id === "openrouter"));
+
+    // 2. Switch provider to claude
+    const postRes = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/api/provider",
+      body: { provider: "claude" },
+    });
+    assert.equal(postRes.status, 200);
+    assert.equal(postRes.body.active, "claude");
+    assert.equal(postRes.body.billing, "subscription");
+
+    // 3. Update OpenRouter key
+    const updateKeyRes = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/api/provider",
+      body: { apiKey: "new-secret-key-12345" },
+    });
+    assert.equal(updateKeyRes.status, 200);
+    assert.equal(openRouter.hasApiKey(), true);
+  } finally {
+    srv.close();
+  }
+});

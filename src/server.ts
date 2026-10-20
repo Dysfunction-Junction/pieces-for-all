@@ -21,7 +21,14 @@ import { resolve } from "node:path";
 import { OpenRouterClient, OpenRouterError, sanitizeDiagnostics } from "./openrouter.js";
 import { PiecesClient, ContextResult, combineSignals } from "./pieces.js";
 import { loadEnv } from "./env.js";
-import { ReasoningClient, resolveReasoningClient } from "./reasoning.js";
+import {
+  ReasoningClient,
+  resolveReasoningClient,
+  getProviderCatalog,
+  buildReasoningClient,
+  ReasoningProvider,
+} from "./reasoning.js";
+import { renderHtmlApp } from "./web-ui.js";
 import {
   appendMemoryLog,
   buildMemoryPrompt,
@@ -69,6 +76,7 @@ export interface ServerConfig {
 export interface AskRequestBody {
   query?: string;
   model?: string;
+  provider?: string;
 }
 
 function getSafeCorsHeaders(origin: string | undefined): Record<string, string> {
@@ -242,7 +250,7 @@ function readyMessage(piecesOk: boolean, piecesBaseUrl: string, reasoning: Reaso
 export function createGatewayApp(config: ServerConfig = {}) {
   const pieces = config.piecesClient ?? new PiecesClient();
   const openRouter = config.openRouterClient ?? new OpenRouterClient();
-  const reasoning = config.reasoningClient ?? resolveReasoningClient(openRouter);
+  let reasoning = config.reasoningClient ?? resolveReasoningClient(openRouter);
   const memoryLogPath = config.memoryLogPath ?? DEFAULT_MEMORY_LOG;
   const saveMemoriesToPieces = config.saveMemoriesToPieces ?? true;
   const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
@@ -429,7 +437,23 @@ export function createGatewayApp(config: ServerConfig = {}) {
       return;
     }
 
-    // GET /health
+    const acceptHeader = (req.headers.accept ?? "").toLowerCase();
+    const wantsHtml = acceptHeader.includes("text/html");
+
+    // GET /ui or GET / when requested by a browser accepting HTML
+    if (method === "GET" && (pathname === "/ui" || (pathname === "/" && wantsHtml))) {
+      const html = renderHtmlApp();
+      const corsHeaders = getSafeCorsHeaders(origin);
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": Buffer.byteLength(html, "utf8"),
+        ...corsHeaders,
+      });
+      res.end(html);
+      return;
+    }
+
+    // GET /health (or GET / for API/JSON callers)
     if (method === "GET" && (pathname === "/health" || pathname === "/")) {
       const piecesHealth = await pieces.checkHealth();
       const hasKey = openRouter.hasApiKey();
@@ -462,6 +486,86 @@ export function createGatewayApp(config: ServerConfig = {}) {
       };
 
       sendJson(res, 200, responseData, origin);
+      return;
+    }
+
+    // GET /api/providers
+    if (method === "GET" && pathname === "/api/providers") {
+      const catalog = getProviderCatalog(openRouter);
+      sendJson(res, 200, {
+        active: reasoning.provider,
+        activeModel: reasoning.getModel(),
+        billing: reasoning.billing,
+        ready: reasoning.hasCredentials(),
+        providers: catalog,
+      }, origin);
+      return;
+    }
+
+    // POST /api/provider (runtime provider / key toggle)
+    if (method === "POST" && pathname === "/api/provider") {
+      let raw = "";
+      try {
+        raw = await readCappedBody(req, 8192);
+      } catch (err) {
+        sendJson(res, 400, { error: "Payload too large" }, origin);
+        return;
+      }
+      let body: any = {};
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        sendJson(res, 400, { error: "Invalid JSON" }, origin);
+        return;
+      }
+
+      if (typeof body.apiKey === "string" && body.apiKey.trim().length > 0) {
+        openRouter.setApiKey(body.apiKey.trim());
+      }
+      if (typeof body.model === "string" && body.model.trim().length > 0) {
+        openRouter.setModel(body.model.trim());
+      }
+      if (typeof body.provider === "string") {
+        const prov = body.provider.trim().toLowerCase();
+        if (["openrouter", "claude", "codex", "antigravity"].includes(prov)) {
+          reasoning = buildReasoningClient(prov as ReasoningProvider, openRouter, typeof body.model === "string" ? body.model.trim() : undefined);
+        } else {
+          sendJson(res, 400, { error: "Unknown provider" }, origin);
+          return;
+        }
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        active: reasoning.provider,
+        activeModel: reasoning.getModel(),
+        billing: reasoning.billing,
+        ready: reasoning.hasCredentials(),
+      }, origin);
+      return;
+    }
+
+    // GET /api/assets
+    if (method === "GET" && pathname === "/api/assets") {
+      const q = parsedUrl.searchParams.get("query")?.trim();
+      const limitRaw = parsedUrl.searchParams.get("limit");
+      const limit = limitRaw ? parseInt(limitRaw, 10) : 12;
+      if (q && q.length > 0) {
+        const result = await pieces.searchAssets(q, limit);
+        sendJson(res, 200, result.snippets, origin);
+      } else {
+        const assets = await pieces.listRecentAssets(limit);
+        sendJson(res, 200, assets, origin);
+      }
+      return;
+    }
+
+    // GET /api/events
+    if (method === "GET" && pathname === "/api/events") {
+      const limitRaw = parsedUrl.searchParams.get("limit");
+      const limit = limitRaw ? parseInt(limitRaw, 10) : 15;
+      const events = await pieces.fetchRecentEvents(limit);
+      sendJson(res, 200, events, origin);
       return;
     }
 
@@ -597,9 +701,15 @@ export function createGatewayApp(config: ServerConfig = {}) {
       };
       res.on("close", onClientClose);
 
+      // Resolve effective reasoning client for this query
+      const reqProvider = typeof parsedBody.provider === "string" ? parsedBody.provider.trim().toLowerCase() : undefined;
+      const effectiveReasoning = reqProvider && ["openrouter", "claude", "codex", "antigravity"].includes(reqProvider)
+        ? buildReasoningClient(reqProvider as ReasoningProvider, openRouter, requestedModel ? (requestedModel as string).trim() : undefined)
+        : reasoning;
+
       try {
-        if (!reasoning.hasCredentials()) {
-          sendJson(res, 503, missingReasoningPayload(reasoning), origin);
+        if (!effectiveReasoning.hasCredentials()) {
+          sendJson(res, 503, missingReasoningPayload(effectiveReasoning), origin);
           return;
         }
 
@@ -611,7 +721,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
         // Prepare prompts for OpenRouter
         const { systemPrompt, userPrompt } = buildGroundedPrompt(query.trim(), context);
 
-        const completion = await reasoning.chat(userPrompt, systemPrompt, {
+        const completion = await effectiveReasoning.chat(userPrompt, systemPrompt, {
           model: requestedModel ? (requestedModel as string).trim() : undefined,
           signal: abortController.signal,
         });
