@@ -192,16 +192,19 @@ export class DesktopCollector {
               repoPath,
               "log",
               "-n",
-              "1",
-              "--format=%h|%s|%cI",
+              "10",
+              "--format=%h%x00%s%x00%cI",
             ]);
-            const parts = stdout.trim().split("|");
-            if (parts.length >= 3) {
-              results.push({
-                project: entry.name,
-                message: `[${parts[0]}] ${parts[1]}`,
-                date: parts[2],
-              });
+            const lines = stdout.trim().split("\n");
+            for (const line of lines) {
+              const parts = line.trim().split("\0");
+              if (parts.length >= 3 && parts[0] && parts[1] && parts[2]) {
+                results.push({
+                  project: entry.name,
+                  message: `[${parts[0]}] ${parts[1]}`,
+                  date: parts[2],
+                });
+              }
             }
           } catch {
             // Not a working git repo or no commits
@@ -241,20 +244,51 @@ export class DesktopCollector {
   public async ingestDesktopEvent(event: DesktopEvent): Promise<boolean> {
     let seededPieces = false;
 
-    // 1. Send to PiecesOS
+    // 1. Send to PiecesOS (Workstream Event & Grounding Asset with independent error boundaries)
     try {
       const application = await this.getApplication();
       if (application) {
-        const res = await this.fetchFn(`${this.piecesBaseUrl}/workstream_events/create`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            application,
-            trigger: { checkIn: true },
-            readable: event.readable,
-          }),
-        });
-        seededPieces = res.ok;
+        // Workstream event
+        try {
+          const res = await this.fetchFn(`${this.piecesBaseUrl}/workstream_events/create`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              application,
+              trigger: { checkIn: true },
+              readable: event.readable,
+            }),
+          });
+          if (res.ok) seededPieces = true;
+        } catch (wsErr) {
+          console.warn("[DesktopCollector] Workstream event ingest warning:", wsErr);
+        }
+
+        // Grounding Asset (allows PiecesOS Copilot /assets/search to ground answers on computer context)
+        try {
+          const assetRes = await this.fetchFn(`${this.piecesBaseUrl}/assets/create?transferables=false`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              type: "SEEDED_ASSET",
+              asset: {
+                application,
+                metadata: {
+                  name: event.readable.slice(0, 120),
+                  mechanism: "MANUAL",
+                },
+                format: {
+                  fragment: {
+                    string: { raw: event.readable },
+                  },
+                },
+              },
+            }),
+          });
+          if (assetRes.ok) seededPieces = true;
+        } catch (assetErr) {
+          console.warn("[DesktopCollector] Asset ingest warning:", assetErr);
+        }
       }
     } catch (err) {
       console.warn("[DesktopCollector] PiecesOS event ingest warning:", err);
@@ -336,7 +370,7 @@ export class DesktopCollector {
    */
   public async backfillRecentDesktopContext(): Promise<number> {
     const now = new Date();
-    const cutoff = new Date(now.getTime() - 48 * 60 * 60 * 1000); // last 48 hours
+    const cutoff = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000); // last 7 days
 
     const gitActivity = await this.getRecentGitActivity();
     let count = 0;

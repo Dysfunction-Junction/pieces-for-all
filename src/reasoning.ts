@@ -10,8 +10,9 @@
 
 import { OpenRouterClient, type CompletionOptions, type OpenRouterResponse } from "./openrouter.js";
 import { defaultCredentialCheck, SubscriptionCliClient, type SubscriptionProvider } from "./subscription.js";
+import { TriadFusionClient } from "./triad-fusion.js";
 
-export type ReasoningProvider = "openrouter" | SubscriptionProvider;
+export type ReasoningProvider = "openrouter" | SubscriptionProvider | "triad";
 
 export interface ReasoningClient {
   readonly provider: ReasoningProvider;
@@ -34,6 +35,20 @@ export interface ProviderInfo {
 
 export function getProviderCatalog(openRouter: OpenRouterClient): ProviderInfo[] {
   return [
+    {
+      id: "triad",
+      name: "Triad Fusion (Autonomous Failover: Claude Pro -> ChatGPT Plus Codex -> Antigravity)",
+      type: "subscription",
+      available:
+        defaultCredentialCheck("claude") ||
+        defaultCredentialCheck("codex") ||
+        defaultCredentialCheck("antigravity") ||
+        openRouter.hasApiKey(),
+      cost: "$0 incremental (Triad High-Availability)",
+      command: "claude / codex / agy",
+      model: "triad-fusion",
+      tokenShield: "Zero-Token MCP Stripper + Ephemeral Read-Only Sandbox + Auto Failover",
+    },
     {
       id: "claude",
       name: "Claude Pro / Max (CLI)",
@@ -81,6 +96,9 @@ export function buildReasoningClient(
   openRouter: OpenRouterClient,
   model?: string
 ): ReasoningClient {
+  if (provider === "triad") {
+    return new TriadFusionClient({ openRouter });
+  }
   if (provider === "openrouter") {
     if (model) openRouter.setModel(model);
     return wrapOpenRouter(openRouter);
@@ -112,17 +130,11 @@ export function resolveReasoningClient(
     return new SubscriptionCliClient({ provider: raw });
   }
 
-  if (raw === "auto") {
-    const claude = new SubscriptionCliClient({ provider: "claude" });
-    if (claude.hasCredentials()) return claude;
-    const codex = new SubscriptionCliClient({ provider: "codex" });
-    if (codex.hasCredentials()) return codex;
-    const antigravity = new SubscriptionCliClient({ provider: "antigravity" });
-    if (antigravity.hasCredentials()) return antigravity;
-    return wrapOpenRouter(openRouter);
+  if (raw === "auto" || raw === "triad" || raw === "fusion") {
+    return new TriadFusionClient({ openRouter });
   }
 
   throw new Error(
-    `Unknown REASONING_PROVIDER '${raw}'. Use openrouter, claude, codex, antigravity, or auto.`
+    `Unknown REASONING_PROVIDER '${raw}'. Use openrouter, claude, codex, antigravity, triad, or auto.`
   );
 }

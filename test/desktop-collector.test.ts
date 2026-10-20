@@ -19,7 +19,9 @@ test("DesktopCollector - ingests event to PiecesOS and writes usage log", async 
 
   let connectCalled = false;
   let eventCreateCalled = false;
-  let receivedPayload: any = null;
+  let assetCreateCalled = false;
+  let receivedWsPayload: any = null;
+  let receivedAssetPayload: any = null;
 
   const mockFetch: typeof fetch = async (url, init) => {
     const urlStr = String(url);
@@ -34,8 +36,13 @@ test("DesktopCollector - ingests event to PiecesOS and writes usage log", async 
     }
     if (urlStr.endsWith("/workstream_events/create")) {
       eventCreateCalled = true;
-      receivedPayload = JSON.parse(String(init?.body));
+      receivedWsPayload = JSON.parse(String(init?.body));
       return new Response(JSON.stringify({ id: "evt-123" }), { status: 200 });
+    }
+    if (urlStr.includes("/assets/create")) {
+      assetCreateCalled = true;
+      receivedAssetPayload = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ id: "ast-123" }), { status: 200 });
     }
     return new Response("Not found", { status: 404 });
   };
@@ -62,9 +69,17 @@ test("DesktopCollector - ingests event to PiecesOS and writes usage log", async 
   assert.equal(ok, true);
   assert.equal(connectCalled, true);
   assert.equal(eventCreateCalled, true);
-  assert.equal(receivedPayload.application.id, "test-app-id");
-  assert.equal(receivedPayload.trigger.checkIn, true);
-  assert.equal(receivedPayload.readable, event.readable);
+  assert.equal(assetCreateCalled, true);
+
+  // Assert workstream payload
+  assert.equal(receivedWsPayload.application.id, "test-app-id");
+  assert.equal(receivedWsPayload.trigger.checkIn, true);
+  assert.equal(receivedWsPayload.readable, event.readable);
+
+  // Assert asset payload
+  assert.equal(receivedAssetPayload.type, "SEEDED_ASSET");
+  assert.equal(receivedAssetPayload.asset.application.id, "test-app-id");
+  assert.equal(receivedAssetPayload.asset.format.fragment.string.raw, event.readable);
 
   const status = collector.getStatus();
   assert.equal(status.totalEventsIngested, 1);
@@ -75,6 +90,47 @@ test("DesktopCollector - ingests event to PiecesOS and writes usage log", async 
   const parsedFile = JSON.parse(fileContent.trim());
   assert.equal(parsedFile.id, "test-event-1");
   assert.equal(parsedFile.readable, event.readable);
+
+  await rm(tempDir, { recursive: true, force: true });
+});
+
+test("DesktopCollector - independent error boundaries isolate thrown workstream and asset requests", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "pieces-test-boundaries-"));
+  const usageLogPath = join(tempDir, "pieces-usage-log.jsonl");
+
+  // 1. Workstream throws, asset succeeds -> overall ok is true
+  let assetCreated = false;
+  const mockFetchWsFails: typeof fetch = async (url) => {
+    const urlStr = String(url);
+    if (urlStr.endsWith("/connect")) {
+      return new Response(JSON.stringify({ application: { id: "app-1" } }), { status: 200 });
+    }
+    if (urlStr.includes("/workstream_events/create")) {
+      throw new Error("Workstream endpoint crashed with network timeout");
+    }
+    if (urlStr.includes("/assets/create")) {
+      assetCreated = true;
+      return new Response(JSON.stringify({ id: "ast-456" }), { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
+  };
+
+  const collector1 = new DesktopCollector({
+    piecesBaseUrl: "http://mock-pieces:39300",
+    usageLogPath,
+    fetchFn: mockFetchWsFails,
+  });
+
+  const event1: DesktopEvent = {
+    id: "evt-iso-1",
+    type: "desktop_telemetry",
+    timestamp: new Date().toISOString(),
+    readable: "[Windows · IDE] Isolated workstream failure test",
+  };
+
+  const ok1 = await collector1.ingestDesktopEvent(event1);
+  assert.equal(ok1, true, "Should succeed via asset when workstream throws");
+  assert.equal(assetCreated, true, "Asset creation must still run");
 
   await rm(tempDir, { recursive: true, force: true });
 });
