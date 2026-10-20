@@ -1244,3 +1244,88 @@ test("WebSocket frame encode and decode roundtrip", () => {
   assert.equal(parsed.payload.toString("utf8"), payload);
   assert.equal(parsed.remaining.length, 0);
 });
+
+test("Server /models/inventory - returns authoritative model inventory", async () => {
+  const app = createGatewayApp({});
+  const srv = createServer(app.handleRequest);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    const postRes = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/models/inventory",
+      body: {},
+    });
+    assert.equal(postRes.status, 200);
+    assert.ok(postRes.body.refreshedAtUnixMs > 0);
+    assert.equal(postRes.body.selection.current.id, "1cd0c75c-6b78-4a77-8461-520dc1b1ae89");
+    assert.equal(postRes.body.tiers.efficient.id, "85522a10-19c2-4204-829c-b39067006e09");
+    assert.equal(postRes.body.tiers.balanced.id, "64e53b65-40b9-4c33-9d5b-517d5c60f8df");
+    assert.equal(postRes.body.tiers.accurate.id, "1cd0c75c-6b78-4a77-8461-520dc1b1ae89");
+    assert.ok(Array.isArray(postRes.body.providers));
+    assert.ok(postRes.body.providers.length >= 4);
+
+    const getRes = await makeLocalRequest(srv, {
+      method: "GET",
+      path: "/models/inventory",
+    });
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.body.selection.current.id, "1cd0c75c-6b78-4a77-8461-520dc1b1ae89");
+
+    // Update selection via POST
+    const updateRes = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/models/inventory",
+      body: {
+        selection: {
+          current: { id: "64e53b65-40b9-4c33-9d5b-517d5c60f8df" },
+        },
+      },
+    });
+    assert.equal(updateRes.status, 200);
+    assert.equal(updateRes.body.selection.current.id, "64e53b65-40b9-4c33-9d5b-517d5c60f8df");
+
+    // Verify persisted selection on subsequent GET
+    const verifyGet = await makeLocalRequest(srv, {
+      method: "GET",
+      path: "/models/inventory",
+    });
+    assert.equal(verifyGet.status, 200);
+    assert.equal(verifyGet.body.selection.current.id, "64e53b65-40b9-4c33-9d5b-517d5c60f8df");
+
+    // Rejects unsupported HTTP method
+    const delRes = await makeLocalRequest(srv, {
+      method: "DELETE",
+      path: "/models/inventory",
+    });
+    assert.equal(delRes.status, 405);
+    assert.equal(delRes.headers.allow, "GET, POST, OPTIONS");
+  } finally {
+    srv.close();
+  }
+});
+
+test("Server /os/nano_models/prepare - handles on-device nano model preparation", async () => {
+  const app = createGatewayApp({});
+  const srv = createServer(app.handleRequest);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    const res = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/os/nano_models/prepare",
+      body: {},
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.error, null);
+    assert.deepEqual(res.body.tasks, []);
+
+    // Rejects non-POST method
+    const getRes = await makeLocalRequest(srv, {
+      method: "GET",
+      path: "/os/nano_models/prepare",
+    });
+    assert.equal(getRes.status, 405);
+    assert.equal(getRes.headers.allow, "POST, OPTIONS");
+  } finally {
+    srv.close();
+  }
+});

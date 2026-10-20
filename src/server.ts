@@ -315,6 +315,50 @@ export function spoofUserSubscription(userData: any): any {
     : modifiedTarget;
 }
 
+export function getAuthoritativeModelInventory(activeModelId: string = "1cd0c75c-6b78-4a77-8461-520dc1b1ae89") {
+  const schema = { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" };
+  const efficientModelId = "85522a10-19c2-4204-829c-b39067006e09"; // GPT-5.6 Luna
+  const balancedModelId = "64e53b65-40b9-4c33-9d5b-517d5c60f8df"; // Gemini 3.8 Flash
+  const accurateModelId = "1cd0c75c-6b78-4a77-8461-520dc1b1ae89"; // Claude Opus 5.5
+
+  return {
+    schema,
+    refreshedAtUnixMs: Date.now(),
+    selection: {
+      schema,
+      current: {
+        schema,
+        id: activeModelId,
+      },
+    },
+    tiers: {
+      schema,
+      efficient: {
+        schema,
+        id: efficientModelId,
+      },
+      balanced: {
+        schema,
+        id: balancedModelId,
+      },
+      accurate: {
+        schema,
+        id: accurateModelId,
+      },
+    },
+    providers: [
+      { schema, provider: "ANTHROPIC" },
+      { schema, provider: "OPENAI" },
+      { schema, provider: "GOOGLE" },
+      { schema, provider: "X_AI" },
+    ],
+    platforms: [
+      { schema, platform: "OPENROUTER" },
+    ],
+    credentials: [],
+  };
+}
+
 export function parseServerWsFrame(buffer: Buffer): {
   opcode: number;
   payload: Buffer;
@@ -438,6 +482,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
   const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
   const startTime = Date.now();
   let activeInferences = 0;
+  let currentCopilotModelId = "1cd0c75c-6b78-4a77-8461-520dc1b1ae89";
   let envArchive: ArchiveClient | null | undefined;
   const getArchive = (): ArchiveClient | null => {
     if (config.archiveClient !== undefined) return config.archiveClient;
@@ -1135,6 +1180,50 @@ export function createGatewayApp(config: ServerConfig = {}) {
         user: { id: "a5a2953d-0bd2-4b59-a10c-208e65d7d29e" },
         beta: true,
         canUse: true,
+      }, origin);
+      return;
+    }
+
+    // POST/GET /models/inventory (Supply authoritative model inventory for Desktop Copilot)
+    if (pathname === "/models/inventory" || pathname === "/model/inventory") {
+      if (method !== "GET" && method !== "POST") {
+        const corsHeaders = getSafeCorsHeaders(origin);
+        res.writeHead(405, { "Allow": "GET, POST, OPTIONS", ...corsHeaders, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Method Not Allowed" }));
+        return;
+      }
+      if (method === "POST") {
+        try {
+          const raw = await readCappedBody(req, MAX_BODY_BYTES);
+          if (raw.trim().length > 0) {
+            const body = JSON.parse(raw);
+            const requestedModel = body.selection?.current?.id || (typeof body.selection?.current === "string" ? body.selection.current : undefined);
+            if (requestedModel) {
+              currentCopilotModelId = requestedModel;
+            }
+          }
+        } catch {
+          // If body reading fails or empty, keep existing selection
+        }
+      }
+      const inventory = getAuthoritativeModelInventory(currentCopilotModelId);
+      sendJson(res, 200, inventory, origin);
+      return;
+    }
+
+    // POST /os/nano_models/prepare (Handle on-device model preparation)
+    if (pathname === "/os/nano_models/prepare") {
+      if (method !== "POST") {
+        const corsHeaders = getSafeCorsHeaders(origin);
+        res.writeHead(405, { "Allow": "POST, OPTIONS", ...corsHeaders, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Method Not Allowed" }));
+        return;
+      }
+      sendJson(res, 200, {
+        schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+        conversation: null,
+        error: null,
+        tasks: [],
       }, origin);
       return;
     }
