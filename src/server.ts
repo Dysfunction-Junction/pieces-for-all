@@ -39,6 +39,7 @@ import {
 } from "./memories.js";
 import { localLTM } from "./local-ltm.js";
 import { ArchiveClient } from "./archive-client.js";
+import { DesktopCollector } from "./desktop-collector.js";
 
 function safeCompareTokens(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
@@ -71,6 +72,10 @@ export interface ServerConfig {
    * (null = archive search disabled; the response then has no `archive` field).
    */
   archiveClient?: ArchiveClient | null;
+  /**
+   * Windows Desktop Context Collector.
+   */
+  desktopCollector?: DesktopCollector;
 }
 
 export interface AskRequestBody {
@@ -252,6 +257,10 @@ export function createGatewayApp(config: ServerConfig = {}) {
   const pieces = config.piecesClient ?? new PiecesClient();
   const openRouter = config.openRouterClient ?? new OpenRouterClient();
   let reasoning = config.reasoningClient ?? resolveReasoningClient(openRouter);
+  const desktopCollector = config.desktopCollector ?? new DesktopCollector({
+    piecesBaseUrl: pieces.getBaseUrl(),
+    localLtm: localLTM,
+  });
   const memoryLogPath = config.memoryLogPath ?? DEFAULT_MEMORY_LOG;
   const saveMemoriesToPieces = config.saveMemoriesToPieces ?? true;
   const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
@@ -570,6 +579,25 @@ export function createGatewayApp(config: ServerConfig = {}) {
       return;
     }
 
+    // GET /api/desktop/status
+    if (method === "GET" && pathname === "/api/desktop/status") {
+      sendJson(res, 200, desktopCollector.getStatus(), origin);
+      return;
+    }
+
+    // POST /api/desktop/sync
+    if (method === "POST" && pathname === "/api/desktop/sync") {
+      const snap = await desktopCollector.captureNow();
+      const backfilled = await desktopCollector.backfillRecentDesktopContext();
+      sendJson(res, 200, {
+        ok: true,
+        snapshot: snap,
+        backfilledCount: backfilled,
+        status: desktopCollector.getStatus(),
+      }, origin);
+      return;
+    }
+
     // POST /ask
     if (method === "POST" && pathname === "/ask") {
       // Content-Type enforcement (must be application/json)
@@ -882,7 +910,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
     sendJson(res, 404, { error: "Not Found", availableRoutes: ["GET /health", "POST /ask", "POST /memorize"] }, origin);
   };
 
-  return { handleRequest, pieces, openRouter, reasoning };
+  return { handleRequest, pieces, openRouter, reasoning, desktopCollector };
 }
 
 /**
@@ -904,7 +932,7 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
   const parsedPort = process.env.PORT ? parseInt(process.env.PORT, 10) : NaN;
   const port = config.port ?? (!Number.isNaN(parsedPort) ? parsedPort : DEFAULT_PORT);
   const host = config.host ?? DEFAULT_HOST;
-  const { handleRequest, pieces } = createGatewayApp(config);
+  const { handleRequest, pieces, desktopCollector } = createGatewayApp(config);
 
   const server = createServer((req, res) => {
     handleRequest(req, res).catch((err) => {
@@ -920,6 +948,10 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
   server.requestTimeout = 120_000;
   server.headersTimeout = 20_000;
   server.timeout = 0;
+
+  server.on("close", () => {
+    desktopCollector.stop();
+  });
 
   const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
 
@@ -942,6 +974,12 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
 
       if (!gatewayToken) {
         console.log("[pieces-for-all] Notice: No GATEWAY_TOKEN configured; loopback callers can access /ask without auth.");
+      }
+
+      // Start desktop context watcher if enabled (default true)
+      if (process.env.ENABLE_DESKTOP_WATCHER !== "false") {
+        desktopCollector.start();
+        console.log("[pieces-for-all] Windows Desktop Context Watcher started.");
       }
 
       // Non-blocking readiness poll on startup (up to 3 attempts, 500ms apart)

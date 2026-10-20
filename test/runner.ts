@@ -22,6 +22,7 @@ const testFiles = [
   join(__dirname, "local-ltm.test.ts"),
   join(__dirname, "embeddings.test.ts"),
   join(__dirname, "archive-client.test.ts"),
+  join(__dirname, "desktop-collector.test.ts"),
 ];
 
 // Keep the suite hermetic: only embeddings.test.ts exercises embeddings (with a
