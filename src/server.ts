@@ -42,6 +42,7 @@ import {
 import { localLTM } from "./local-ltm.js";
 import { ArchiveClient } from "./archive-client.js";
 import { DesktopCollector } from "./desktop-collector.js";
+import { PortGuardian } from "./port-guardian.js";
 
 function safeCompareTokens(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
@@ -78,6 +79,10 @@ export interface ServerConfig {
    * Windows Desktop Context Collector.
    */
   desktopCollector?: DesktopCollector;
+  /**
+   * Port Guardian for Pieces Desktop .port.txt.
+   */
+  portGuardian?: PortGuardian | null;
 }
 
 export interface AskRequestBody {
@@ -477,6 +482,12 @@ export function createGatewayApp(config: ServerConfig = {}) {
     piecesBaseUrl: pieces.getBaseUrl(),
     localLtm: localLTM,
   });
+  const portGuardian =
+    config.portGuardian !== undefined
+      ? config.portGuardian
+      : process.env.PIECES_PORT_GUARDIAN !== "false"
+        ? new PortGuardian({ targetPort: config.port ?? (process.env.PORT ? parseInt(process.env.PORT, 10) : DEFAULT_PORT) })
+        : null;
   const memoryLogPath = config.memoryLogPath ?? DEFAULT_MEMORY_LOG;
   const saveMemoriesToPieces = config.saveMemoriesToPieces ?? true;
   const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
@@ -712,6 +723,8 @@ export function createGatewayApp(config: ServerConfig = {}) {
           ready: reasoningReady,
           model: reasoning.getModel(),
         },
+        desktopCollector: desktopCollector.getStatus(),
+        portGuardian: portGuardian ? portGuardian.getStatus() : null,
         message: readyMessage(piecesHealth.ok, pieces.getBaseUrl(), reasoning),
       };
 
@@ -814,6 +827,23 @@ export function createGatewayApp(config: ServerConfig = {}) {
         snapshot: snap,
         backfilledCount: backfilled,
         status: desktopCollector.getStatus(),
+      }, origin);
+      return;
+    }
+
+    // GET /api/guardian/status
+    if (method === "GET" && pathname === "/api/guardian/status") {
+      sendJson(res, 200, portGuardian ? portGuardian.getStatus() : { running: false, disabled: true }, origin);
+      return;
+    }
+
+    // POST /api/guardian/enforce
+    if (method === "POST" && pathname === "/api/guardian/enforce") {
+      const enforced = portGuardian ? portGuardian.enforce() : false;
+      sendJson(res, 200, {
+        ok: true,
+        enforced,
+        status: portGuardian ? portGuardian.getStatus() : { running: false, disabled: true },
       }, origin);
       return;
     }
@@ -1358,7 +1388,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
     proxyPass(req, res, `${pieces.getBaseUrl()}${parsedUrl.pathname}${parsedUrl.search}`);
   };
 
-  return { handleRequest, pieces, openRouter, reasoning, desktopCollector };
+  return { handleRequest, pieces, openRouter, reasoning, desktopCollector, portGuardian };
 }
 
 /**
@@ -1380,7 +1410,7 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
   const parsedPort = process.env.PORT ? parseInt(process.env.PORT, 10) : NaN;
   const port = config.port ?? (!Number.isNaN(parsedPort) ? parsedPort : DEFAULT_PORT);
   const host = config.host ?? DEFAULT_HOST;
-  const { handleRequest, pieces, desktopCollector } = createGatewayApp(config);
+  const { handleRequest, pieces, desktopCollector, portGuardian } = createGatewayApp(config);
 
   const server = createServer((req, res) => {
     handleRequest(req, res).catch((err) => {
@@ -1493,8 +1523,20 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
     });
   });
 
+  let onShutdownSignal: (() => void) | null = null;
+
   server.on("close", () => {
+    if (onShutdownSignal) {
+      process.removeListener("SIGINT", onShutdownSignal);
+      process.removeListener("SIGTERM", onShutdownSignal);
+      onShutdownSignal = null;
+    }
     desktopCollector.stop();
+    if (portGuardian) {
+      try {
+        portGuardian.stop();
+      } catch {}
+    }
   });
 
   const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
@@ -1512,6 +1554,22 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
       const addr = server.address();
       const actualPort = typeof addr === "object" && addr !== null ? addr.port : port;
 
+      // Install graceful signal handlers only after successful bind
+      onShutdownSignal = () => {
+        const forceExitTimer = setTimeout(() => {
+          process.exit(0);
+        }, 1500);
+        if (forceExitTimer.unref) forceExitTimer.unref();
+
+        try {
+          server.close();
+        } catch {
+          process.exit(0);
+        }
+      };
+      process.once("SIGINT", onShutdownSignal);
+      process.once("SIGTERM", onShutdownSignal);
+
       console.log(`[pieces-for-all] Gateway running at http://${host}:${actualPort}`);
       console.log(`[pieces-for-all] Health: http://${host}:${actualPort}/health`);
       console.log(`[pieces-for-all] Ask:    POST http://${host}:${actualPort}/ask`);
@@ -1522,8 +1580,23 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
 
       // Start desktop context watcher if enabled (default true)
       if (process.env.ENABLE_DESKTOP_WATCHER !== "false") {
-        desktopCollector.start();
-        console.log("[pieces-for-all] Windows Desktop Context Watcher started.");
+        try {
+          desktopCollector.start();
+          console.log("[pieces-for-all] Windows Desktop Context Watcher started.");
+        } catch (err) {
+          console.warn("[pieces-for-all] Desktop Context Watcher failed to start:", err);
+        }
+      }
+
+      // Start port guardian with verified actual listening port
+      if (portGuardian && process.env.PIECES_PORT_GUARDIAN !== "false") {
+        try {
+          portGuardian.setTargetPort(actualPort);
+          portGuardian.start();
+          console.log(`[pieces-for-all] Port Guardian active: guarding Pieces Desktop port -> ${actualPort}`);
+        } catch (err) {
+          console.warn("[pieces-for-all] Port Guardian failed to start:", err);
+        }
       }
 
       // Non-blocking readiness poll on startup (up to 3 attempts, 500ms apart)

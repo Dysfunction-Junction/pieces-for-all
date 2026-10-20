@@ -18,6 +18,7 @@ async function main() {
   await import("./archive-client.test.js");
   await import("./desktop-collector.test.js");
   await import("./triad-fusion.test.js");
+  await import("./port-guardian.test.js");
 }
 
 main().catch((err) => {
