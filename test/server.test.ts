@@ -1337,7 +1337,7 @@ test("buildConnectedContext - contract invariants, null-safety, and enum coercio
   assert.equal(ctxDefault.schema.migration, 24);
   assert.equal(typeof ctxDefault.os, "string");
   assert.equal(ctxDefault.health.os.version, "12.6.2");
-  assert.equal(ctxDefault.application.name, "PIECES_FOR_X");
+  assert.equal(ctxDefault.application.name, "PIECES_FOR_DEVELOPERS");
   assert.equal(ctxDefault.application.capabilities, "BLENDED");
   assert.equal(ctxDefault.application.platform, "WINDOWS");
   assert.equal(ctxDefault.application.privacy, "OPEN");
@@ -1363,7 +1363,7 @@ test("buildConnectedContext - contract invariants, null-safety, and enum coercio
     },
   });
   assert.equal(ctxDesktop.application.id, "app-123");
-  assert.equal(ctxDesktop.application.name, "PIECES_FOR_DESKTOP");
+  assert.equal(ctxDesktop.application.name, "PIECES_FOR_DEVELOPERS"); // coerced safely from invalid name
   assert.equal(ctxDesktop.application.capabilities, "BLENDED"); // coerced safely
   assert.equal(ctxDesktop.application.platform, "WINDOWS"); // coerced safely
   assert.equal(ctxDesktop.application.privacy, "OPEN"); // coerced safely
@@ -1372,13 +1372,13 @@ test("buildConnectedContext - contract invariants, null-safety, and enum coercio
   // Health is server-authoritative
   assert.equal(ctxDesktop.health.os.version, "12.6.2");
 
-  // Test legacy flat body
+  // Test legacy flat body with recognized name
   const ctxFlat = buildConnectedContext({
-    name: "PIECES_FOR_LEGACY",
+    name: "PIECES_FOR_DEVELOPERS_CLI",
     version: "5.0.0",
     capabilities: "CLOUD",
   });
-  assert.equal(ctxFlat.application.name, "PIECES_FOR_LEGACY");
+  assert.equal(ctxFlat.application.name, "PIECES_FOR_DEVELOPERS_CLI");
   assert.equal(ctxFlat.application.capabilities, "CLOUD");
   assert.equal(ctxFlat.application.onboarded, true);
 });

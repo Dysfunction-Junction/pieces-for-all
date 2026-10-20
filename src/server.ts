@@ -409,13 +409,28 @@ export function buildConnectedContext(incoming?: any): any {
         ? incoming
         : {};
 
+  const allowedAppNames = [
+    "PIECES_FOR_DEVELOPERS",
+    "PIECES_FOR_DEVELOPERS_CLI",
+    "PIECES_FOR_DEVELOPERS_VS_CODE",
+    "PIECES_FOR_DEVELOPERS_JETBRAINS",
+    "PIECES_FOR_DEVELOPERS_CHROME",
+    "PIECES_FOR_DEVELOPERS_EDGE",
+    "PIECES_FOR_DEVELOPERS_FIREFOX",
+    "PIECES_FOR_DEVELOPERS_BRAVE",
+    "PIECES_FOR_DEVELOPERS_OBSIDIAN",
+    "PIECES_FOR_DEVELOPERS_JUPYTER",
+  ] as const;
+
+  const rawName = app.name === "PIECES_FOR_X" ? "PIECES_FOR_DEVELOPERS" : app.name;
+
   return {
     schema,
     os: typeof incoming?.os === "string" && incoming.os.trim().length > 0 ? incoming.os.trim() : osId,
     application: {
       schema,
       id: typeof app.id === "string" && app.id.trim().length > 0 ? app.id.trim() : defaultAppId,
-      name: typeof app.name === "string" && app.name.trim().length > 0 ? app.name.trim() : "PIECES_FOR_X",
+      name: pickEnum(rawName, allowedAppNames, "PIECES_FOR_DEVELOPERS"),
       version: typeof app.version === "string" && app.version.trim().length > 0 ? app.version.trim() : "6.1.0",
       platform: pickEnum(app.platform, ["WINDOWS", "MACOS", "LINUX", "IOS", "ANDROID", "WEB"] as const, "WINDOWS"),
       onboarded: typeof app.onboarded === "boolean" ? app.onboarded : true,
