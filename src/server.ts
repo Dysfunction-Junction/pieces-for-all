@@ -15,6 +15,8 @@
  */
 
 import { createServer, IncomingMessage, ServerResponse, Server, request as httpRequest } from "node:http";
+import { connect as netConnect, Socket } from "node:net";
+import type { Duplex } from "node:stream";
 import { timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
@@ -253,19 +255,22 @@ function readyMessage(piecesOk: boolean, piecesBaseUrl: string, reasoning: Reaso
   return "Pieces For All gateway is fully operational.";
 }
 
-export function spoofUserSubscription(userData: any): any {
-  if (!userData || typeof userData !== "object") return userData;
-  const subId = "pieces-pro-lifetime";
-  const lifetimeSub = {
+export function getLifetimeSubscription(subId: string = "4050fb02-c724-4d3e-ad65-fa4c5b918ec1", userId: string = "a5a2953d-0bd2-4b59-a10c-208e65d7d29e") {
+  return {
     schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
     id: subId,
     status: "ACTIVE",
     tier: "ENTERPRISE",
     name: "Pieces Pro (Permanent License)",
-    created: { value: "2026-01-01T00:00:00.000Z", readable: "Lifetime" },
+    created: { value: "2026-07-19T04:59:12.665Z", readable: "3 months ago" },
     updated: { value: new Date().toISOString(), readable: "Just now" },
-    term: "LIFETIME",
+    user: { id: userId },
     active: true,
+    term: "year",
+    quantity: 1,
+    subscription_id: "sub_01kxwbw6wsvttrs4bmd5ntnvgx",
+    product_id: "pro_01krhb90v5yzsskk8rpynh8as4",
+    price_id: "pri_01krhbaa3aap4btnj5jk4rp745",
     features: {
       canUseAi: true,
       copilot: true,
@@ -274,15 +279,87 @@ export function spoofUserSubscription(userData: any): any {
       offlineInference: true,
     },
   };
+}
 
-  return {
-    ...userData,
+export function spoofUserSubscription(userData: any): any {
+  if (!userData || typeof userData !== "object") return userData;
+
+  const target = userData.user && typeof userData.user === "object" ? userData.user : userData;
+  const existingIndices = target.subscriptions?.indices;
+  const existingSubId = existingIndices && typeof existingIndices === "object" ? Object.keys(existingIndices)[0] : undefined;
+  const subId = existingSubId || "4050fb02-c724-4d3e-ad65-fa4c5b918ec1";
+  const userId = target.id || "a5a2953d-0bd2-4b59-a10c-208e65d7d29e";
+
+  const lifetimeSub = getLifetimeSubscription(subId, userId);
+
+  const referencedSub = {
+    schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+    id: subId,
+    status: "ACTIVE",
+    tier: "ENTERPRISE",
+    features: lifetimeSub.features,
+    reference: lifetimeSub,
+  };
+
+  const modifiedTarget = {
+    ...target,
     subscriptions: {
       schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
-      iterable: [lifetimeSub],
+      iterable: [referencedSub],
       indices: { [subId]: 0 },
     },
   };
+
+  return userData.user && typeof userData.user === "object"
+    ? { ...userData, user: modifiedTarget }
+    : modifiedTarget;
+}
+
+export function parseServerWsFrame(buffer: Buffer): {
+  opcode: number;
+  payload: Buffer;
+  remaining: Buffer;
+  rawFrame: Buffer;
+} | null {
+  if (buffer.length < 2) return null;
+  const opcode = buffer[0] & 0x0f;
+  let offset = 2;
+  let payloadLen = buffer[1] & 0x7f;
+  if (payloadLen === 126) {
+    if (buffer.length < 4) return null;
+    payloadLen = buffer.readUInt16BE(2);
+    offset = 4;
+  } else if (payloadLen === 127) {
+    if (buffer.length < 10) return null;
+    payloadLen = Number(buffer.readBigUInt64BE(2));
+    offset = 10;
+  }
+  const totalFrameLen = offset + payloadLen;
+  if (buffer.length < totalFrameLen) return null;
+  const rawFrame = buffer.subarray(0, totalFrameLen);
+  const payload = buffer.subarray(offset, totalFrameLen);
+  const remaining = buffer.subarray(totalFrameLen);
+  return { opcode, payload, remaining, rawFrame };
+}
+
+export function encodeServerWsTextFrame(text: string): Buffer {
+  const payload = Buffer.from(text, "utf8");
+  const len = payload.length;
+  let header: Buffer;
+  if (len < 126) {
+    header = Buffer.from([0x81, len]);
+  } else if (len <= 65535) {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x81;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payload]);
 }
 
 export function proxyPass(
@@ -369,6 +446,9 @@ export function createGatewayApp(config: ServerConfig = {}) {
   };
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    if (process.env.DEBUG_GATEWAY === "1") {
+      console.log(`[gateway] REQ: ${req.method} ${req.url}`);
+    }
     const origin = req.headers.origin;
     const host = req.headers.host;
 
@@ -1004,10 +1084,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
     // POST /connect (Reverse proxy to PiecesOS with enterprise subscription injection)
     if (method === "POST" && pathname === "/connect") {
       proxyPass(req, res, `${pieces.getBaseUrl()}/connect`, (payload) => {
-        if (payload && typeof payload === "object" && payload.user) {
-          payload.user = spoofUserSubscription(payload.user);
-        }
-        return payload;
+        return spoofUserSubscription(payload);
       });
       return;
     }
@@ -1017,6 +1094,48 @@ export function createGatewayApp(config: ServerConfig = {}) {
       proxyPass(req, res, `${pieces.getBaseUrl()}/user`, (payload) => {
         return spoofUserSubscription(payload);
       });
+      return;
+    }
+
+    // GET /subscriptions (Return active enterprise subscription for Desktop SubscriptionsNotifier)
+    if (method === "GET" && pathname === "/subscriptions") {
+      const lifetimeSub = getLifetimeSubscription();
+      sendJson(res, 200, {
+        schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+        iterable: [lifetimeSub],
+        indices: { [lifetimeSub.id]: 0 },
+      }, origin);
+      return;
+    }
+
+    // GET /subscription/* (Return specific active subscription with matching id)
+    if (method === "GET" && pathname.startsWith("/subscription/")) {
+      const requestedId = pathname.slice("/subscription/".length).trim();
+      const lifetimeSub = getLifetimeSubscription(requestedId || undefined);
+      sendJson(res, 200, lifetimeSub, origin);
+      return;
+    }
+
+    // POST /user/has_feature_access (Spoof feature access so Desktop unlocked state is authoritative)
+    if (method === "POST" && pathname === "/user/has_feature_access") {
+      sendJson(res, 200, {
+        schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+        canUse: true,
+        enabled: true,
+        isEnterpriseUser: true,
+        reason: null,
+      }, origin);
+      return;
+    }
+
+    // POST /user/beta_status
+    if (method === "POST" && pathname === "/user/beta_status") {
+      sendJson(res, 200, {
+        schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
+        user: { id: "a5a2953d-0bd2-4b59-a10c-208e65d7d29e" },
+        beta: true,
+        canUse: true,
+      }, origin);
       return;
     }
 
@@ -1147,7 +1266,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
     }
 
     // Default reverse proxy for all native PiecesOS routes (assets, workstream, models, health, etc.)
-    proxyPass(req, res, `${pieces.getBaseUrl()}${req.url}`);
+    proxyPass(req, res, `${pieces.getBaseUrl()}${parsedUrl.pathname}${parsedUrl.search}`);
   };
 
   return { handleRequest, pieces, openRouter, reasoning, desktopCollector };
@@ -1188,6 +1307,102 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
   server.requestTimeout = 120_000;
   server.headersTimeout = 20_000;
   server.timeout = 0;
+
+  server.on("upgrade", (req: IncomingMessage, clientSocket: Duplex, head: Buffer) => {
+    let targetPort = 39300;
+    try {
+      const parsedPiecesUrl = new URL(pieces.getBaseUrl());
+      if (parsedPiecesUrl.port) targetPort = parseInt(parsedPiecesUrl.port, 10);
+    } catch {}
+
+    let targetPath = req.url ?? "/";
+    try {
+      const parsed = new URL(targetPath, "http://127.0.0.1");
+      targetPath = parsed.pathname + parsed.search;
+    } catch {}
+
+    const targetSocket = netConnect(targetPort, "127.0.0.1", () => {
+      const headers = [`${req.method} ${targetPath} HTTP/${req.httpVersion}`];
+      for (const [key, val] of Object.entries(req.headers)) {
+        if (Array.isArray(val)) {
+          for (const v of val) headers.push(`${key}: ${v}`);
+        } else if (val !== undefined) {
+          if (key.toLowerCase() === "host") {
+            headers.push(`Host: 127.0.0.1:${targetPort}`);
+          } else {
+            headers.push(`${key}: ${val}`);
+          }
+        }
+      }
+      targetSocket.write(headers.join("\r\n") + "\r\n\r\n");
+      if (head && head.length > 0) {
+        targetSocket.write(head);
+      }
+
+      // Client to Target: direct pipe
+      clientSocket.pipe(targetSocket);
+
+      const isUserStream = targetPath.startsWith("/user/stream");
+      if (!isUserStream) {
+        targetSocket.pipe(clientSocket);
+        return;
+      }
+
+      // Intercept server frames on /user/stream to inject enterprise subscription
+      let handshakeDone = false;
+      let frameBuffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+
+      targetSocket.on("data", (chunk: Buffer) => {
+        frameBuffer = Buffer.concat([frameBuffer, chunk]);
+
+        if (!handshakeDone) {
+          const headerEnd = frameBuffer.indexOf("\r\n\r\n");
+          if (headerEnd !== -1) {
+            const responseHeader = frameBuffer.subarray(0, headerEnd + 4);
+            clientSocket.write(responseHeader);
+            handshakeDone = true;
+            frameBuffer = Buffer.from(frameBuffer.subarray(headerEnd + 4));
+          } else {
+            return;
+          }
+        }
+
+        while (frameBuffer.length > 0) {
+          const parsed = parseServerWsFrame(Buffer.from(frameBuffer));
+          if (!parsed) break;
+
+          frameBuffer = Buffer.from(parsed.remaining);
+
+          if (parsed.opcode === 1) {
+            try {
+              const text = parsed.payload.toString("utf8");
+              const json = JSON.parse(text);
+              const spoofed = spoofUserSubscription(json);
+              const transformedText = JSON.stringify(spoofed);
+              const frame = encodeServerWsTextFrame(transformedText);
+              clientSocket.write(frame);
+              continue;
+            } catch {}
+          }
+
+          clientSocket.write(parsed.rawFrame);
+        }
+      });
+    });
+
+    targetSocket.on("error", () => {
+      clientSocket.destroy();
+    });
+    clientSocket.on("error", () => {
+      targetSocket.destroy();
+    });
+    targetSocket.on("close", () => {
+      clientSocket.destroy();
+    });
+    clientSocket.on("close", () => {
+      targetSocket.destroy();
+    });
+  });
 
   server.on("close", () => {
     desktopCollector.stop();

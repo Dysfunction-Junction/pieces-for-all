@@ -2,7 +2,13 @@ import "./setup-ltm.js"; // must stay first: redirects memory.add away from the 
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer, request } from "node:http";
-import { createGatewayApp, spoofUserSubscription } from "../src/server.js";
+import {
+  createGatewayApp,
+  spoofUserSubscription,
+  parseServerWsFrame,
+  encodeServerWsTextFrame,
+  getLifetimeSubscription,
+} from "../src/server.js";
 import { PiecesClient } from "../src/pieces.js";
 import { OpenRouterClient } from "../src/openrouter.js";
 import type { ReasoningClient } from "../src/reasoning.js";
@@ -1167,4 +1173,74 @@ test("Server /qgpt/question - answers Desktop Copilot requests with token shield
   } finally {
     srv.close();
   }
+});
+
+test("spoofUserSubscription - handles nested user payload from GET /user", () => {
+  const nested = {
+    user: {
+      id: "nested-123",
+      email: "nested@example.com",
+      subscriptions: { iterable: [] },
+    },
+  };
+  const result = spoofUserSubscription(nested);
+  assert.equal(result.user.id, "nested-123");
+  assert.equal(result.user.subscriptions.iterable.length, 1);
+  assert.equal(result.user.subscriptions.iterable[0].tier, "ENTERPRISE");
+  assert.equal(result.user.subscriptions.iterable[0].status, "ACTIVE");
+});
+
+test("Server /subscriptions & /subscription/:id - returns active enterprise subscription", async () => {
+  const app = createGatewayApp({});
+  const srv = createServer(app.handleRequest);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    const listRes = await makeLocalRequest(srv, {
+      method: "GET",
+      path: "/subscriptions",
+    });
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.body.iterable.length, 1);
+    assert.equal(listRes.body.iterable[0].active, true);
+    assert.equal(listRes.body.iterable[0].tier, "ENTERPRISE");
+
+    const itemRes = await makeLocalRequest(srv, {
+      method: "GET",
+      path: "/subscription/pieces-pro-lifetime",
+    });
+    assert.equal(itemRes.status, 200);
+    assert.equal(itemRes.body.id, "pieces-pro-lifetime");
+    assert.equal(itemRes.body.active, true);
+  } finally {
+    srv.close();
+  }
+});
+
+test("Server /user/has_feature_access - returns enabled and enterprise user", async () => {
+  const app = createGatewayApp({});
+  const srv = createServer(app.handleRequest);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    const res = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/user/has_feature_access",
+      body: {},
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.canUse, true);
+    assert.equal(res.body.enabled, true);
+    assert.equal(res.body.isEnterpriseUser, true);
+  } finally {
+    srv.close();
+  }
+});
+
+test("WebSocket frame encode and decode roundtrip", () => {
+  const payload = JSON.stringify({ test: "websocket", data: "x".repeat(500) });
+  const frame = encodeServerWsTextFrame(payload);
+  const parsed = parseServerWsFrame(frame);
+  assert.ok(parsed !== null);
+  assert.equal(parsed.opcode, 1);
+  assert.equal(parsed.payload.toString("utf8"), payload);
+  assert.equal(parsed.remaining.length, 0);
 });
