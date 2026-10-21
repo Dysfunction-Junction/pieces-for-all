@@ -1,0 +1,152 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { providerGuides, upsertEnv, normalizeKey, runSetup, type SetupDeps } from "../scripts/setup.js";
+
+function parse(content: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of content.split(/\r?\n/)) {
+    const m = /^([A-Z0-9_]+)=(.*)$/.exec(line);
+    if (m) out[m[1]] = m[2];
+  }
+  return out;
+}
+
+function fetchOn(okPorts: number[]): typeof fetch {
+  return (async (input: any) => {
+    const url = new URL(String(input));
+    if (!okPorts.includes(Number(url.port))) throw new Error("ECONNREFUSED");
+    if (url.pathname === "/.well-known/health") return new Response("ok:1", { status: 200 });
+    return new Response("12.6.2", { status: 200 });
+  }) as typeof fetch;
+}
+
+function setup(answers: Record<string, string>, overrides: Partial<SetupDeps> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "pfa-setup-"));
+  const envPath = join(dir, ".env");
+  const examplePath = join(dir, ".env.example");
+  writeFileSync(examplePath, "# example\nOPENROUTER_API_KEY=your_openrouter_api_key_here\n");
+  const logs: string[] = [];
+  const logins: string[] = [];
+  const deps: SetupDeps = {
+    ask: async (id) => answers[id] ?? "",
+    envPath,
+    examplePath,
+    spawnLogin: async (cmd) => { logins.push(cmd); return 0; },
+    log: (s) => logs.push(s),
+    fetchFn: fetchOn([39300, 11434]),
+    credentialCheck: () => false,
+    portFree: async () => true,
+    platform: "linux",
+    env: {},
+    randomToken: () => "a".repeat(48),
+    ...overrides,
+  };
+  return { deps, envPath, logs, logins, read: () => readFileSync(envPath, "utf-8") };
+}
+
+test("upsertEnv - replaces existing key and preserves comments and other lines", () => {
+  const out = upsertEnv("# note\nPORT=1\nOPENROUTER_API_KEY=old\nOTHER=x\n", { OPENROUTER_API_KEY: "new" });
+  assert.equal(out, "# note\nPORT=1\nOPENROUTER_API_KEY=new\nOTHER=x\n");
+});
+
+test("upsertEnv - appends missing key with trailing newline", () => {
+  assert.equal(upsertEnv("A=1", { B: "2" }), "A=1\nB=2\n");
+  assert.equal(upsertEnv("", { B: "2" }), "B=2\n");
+});
+
+test("upsertEnv - keeps CRLF line endings", () => {
+  assert.equal(upsertEnv("A=1\r\nB=2\r\n", { B: "3" }), "A=1\r\nB=3\r\n");
+});
+
+test("normalizeKey - strips whitespace and quotes", () => {
+  assert.equal(normalizeKey('  "sk-or-v1-abc" '), "sk-or-v1-abc");
+  assert.equal(normalizeKey("'sk-or-v1-abc'"), "sk-or-v1-abc");
+  assert.equal(normalizeKey("sk-or-v1-abc"), "sk-or-v1-abc");
+});
+
+test("providerGuides - reports signedIn from credential check", () => {
+  const guides = providerGuides({ credentialCheck: (p) => p === "claude" });
+  const by = Object.fromEntries(guides.map((g) => [g.id, g]));
+  assert.equal(by.claude.signedIn, true);
+  assert.equal(by.codex.signedIn, false);
+  assert.equal(by.antigravity.signedIn, false);
+  assert.equal(by.openrouter.signedIn, null);
+  assert.equal(by.claude.loginCommand, "claude auth login");
+  assert.equal(by.codex.loginCommand, "codex login");
+  assert.equal(by.openrouter.loginCommand, null);
+});
+
+test("runSetup - writes key and provider, never logs the key", async () => {
+  const s = setup({ provider: "openrouter", key: "  sk-or-v1-secret ", token: "n" });
+  await runSetup(s.deps);
+  const env = parse(s.read());
+  assert.equal(env.OPENROUTER_API_KEY, "sk-or-v1-secret");
+  assert.equal(env.REASONING_PROVIDER, "openrouter");
+  assert.ok(s.logs.every((l) => !l.includes("secret")));
+});
+
+test("runSetup - creates .env from .env.example when missing", async () => {
+  const s = setup({ provider: "openrouter", token: "n" });
+  assert.equal(existsSync(s.envPath), false);
+  await runSetup(s.deps);
+  assert.match(s.read(), /# example/);
+});
+
+test("runSetup - empty key answer leaves existing key unchanged", async () => {
+  const s = setup({ provider: "openrouter", key: "", token: "n" });
+  writeFileSync(s.envPath, "OPENROUTER_API_KEY=keepme\n");
+  await runSetup(s.deps);
+  assert.equal(parse(s.read()).OPENROUTER_API_KEY, "keepme");
+});
+
+test("runSetup - generates GATEWAY_TOKEN when accepted and keeps an existing one", async () => {
+  const fresh = setup({ provider: "openrouter", token: "y" });
+  await runSetup(fresh.deps);
+  assert.match(parse(fresh.read()).GATEWAY_TOKEN, /^[0-9a-f]{48}$/);
+
+  const existing = setup({ provider: "openrouter", token: "y" });
+  writeFileSync(existing.envPath, "GATEWAY_TOKEN=mine\n");
+  await runSetup(existing.deps);
+  assert.equal(parse(existing.read()).GATEWAY_TOKEN, "mine");
+});
+
+test("runSetup - writes EXOCORTEX_EMBEDDINGS=0 when Ollama probe fails", async () => {
+  const s = setup({ provider: "openrouter", token: "n" }, { fetchFn: fetchOn([39300]) });
+  await runSetup(s.deps);
+  assert.equal(parse(s.read()).EXOCORTEX_EMBEDDINGS, "0");
+});
+
+test("runSetup - offers :1000 when only it answers", async () => {
+  const s = setup({ provider: "openrouter", token: "n" }, { fetchFn: fetchOn([1000, 11434]) });
+  await runSetup(s.deps);
+  assert.equal(parse(s.read()).PIECES_BASE_URL, "http://127.0.0.1:1000");
+});
+
+test("runSetup - unanswered optional questions write only the provider", async () => {
+  const s = setup({ token: "n" });
+  await runSetup(s.deps);
+  assert.deepEqual(Object.keys(parse(s.read())).filter((k) => k !== "OPENROUTER_API_KEY"), ["REASONING_PROVIDER"]);
+});
+
+test("runSetup - launches login for signed-out CLIs only when accepted", async () => {
+  const s = setup({ "login:claude": "y", "login:codex": "n", "login:antigravity": "", provider: "claude", token: "n" });
+  await runSetup(s.deps);
+  assert.deepEqual(s.logins, ["claude auth login", "agy"]);
+});
+
+test("runSetup - windows-only questions are skipped elsewhere and written on windows", async () => {
+  const answers = { watcher: "y", roots: "C:\code", guardian: "y", provider: "openrouter", token: "n" };
+  const linux = setup(answers);
+  await runSetup(linux.deps);
+  assert.equal(parse(linux.read()).ENABLE_DESKTOP_WATCHER, undefined);
+
+  const win = setup(answers, { platform: "win32" });
+  await runSetup(win.deps);
+  const env = parse(win.read());
+  assert.equal(env.ENABLE_DESKTOP_WATCHER, "true");
+  assert.equal(env.PIECES_PROJECT_ROOTS, "C:\code");
+  assert.equal(env.PIECES_PORT_GUARDIAN, "true");
+});

@@ -23,6 +23,7 @@ async function main() {
   await import("./paths.test.js");
   await import("./opt-in.test.js");
   await import("./doctor.test.js");
+  await import("./setup.test.js");
 }
 
 main().catch((err) => {
