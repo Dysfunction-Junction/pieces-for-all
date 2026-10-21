@@ -9,7 +9,9 @@
     "typecheck": "tsc --noEmit",
     "start": "tsx src/server.ts",
     "test": "tsx test/runner.ts",
-    "e2e": "tsx scripts/e2e-check.ts"
+    "e2e": "tsx scripts/e2e-check.ts",
+    "doctor": "tsx scripts/doctor.ts",
+    "setup": "tsx scripts/setup.ts"
   },
   "keywords": [
     "pieces",

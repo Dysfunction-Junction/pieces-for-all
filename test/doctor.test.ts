@@ -1,0 +1,67 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { runDoctor } from "../scripts/doctor.js";
+
+function fetchOn(okPorts: number[]): typeof fetch {
+  return (async (input: any) => {
+    const url = String(input);
+    const port = Number(new URL(url).port);
+    if (!okPorts.includes(port)) throw new Error("ECONNREFUSED");
+    if (url.endsWith("/.well-known/health")) return new Response("ok:123", { status: 200 });
+    return new Response("12.6.2", { status: 200 });
+  }) as typeof fetch;
+}
+
+const base = { envFileExists: true, portFree: async () => true, credentialCheck: () => false };
+
+function find(checks: Awaited<ReturnType<typeof runDoctor>>, name: string) {
+  const c = checks.find((x) => x.name === name);
+  assert.ok(c, `missing check ${name}`);
+  return c!;
+}
+
+test("runDoctor - Pieces down fails with PIECES_BASE_URL fix", async () => {
+  const checks = await runDoctor({ ...base, env: { OPENROUTER_API_KEY: "k" }, fetchFn: fetchOn([]) });
+  const c = find(checks, "PiecesOS");
+  assert.equal(c.ok, false);
+  assert.match(c.fix ?? "", /PIECES_BASE_URL/);
+});
+
+test("runDoctor - Pieces on :1000 only is found", async () => {
+  const checks = await runDoctor({ ...base, env: { OPENROUTER_API_KEY: "k" }, fetchFn: fetchOn([1000]) });
+  const c = find(checks, "PiecesOS");
+  assert.equal(c.ok, true);
+  assert.match(c.detail, /:1000/);
+});
+
+test("runDoctor - no key and no CLI sign-in fails provider check", async () => {
+  const checks = await runDoctor({ ...base, env: {}, fetchFn: fetchOn([39300]) });
+  assert.equal(find(checks, "Reasoning provider").ok, false);
+});
+
+test("runDoctor - signed-in CLI satisfies auto provider", async () => {
+  const checks = await runDoctor({
+    ...base,
+    env: { REASONING_PROVIDER: "auto" },
+    fetchFn: fetchOn([39300]),
+    credentialCheck: (p) => p === "claude",
+  });
+  assert.equal(find(checks, "Reasoning provider").ok, true);
+});
+
+test("runDoctor - missing .env and busy port are reported", async () => {
+  const checks = await runDoctor({
+    ...base,
+    env: { OPENROUTER_API_KEY: "k" },
+    fetchFn: fetchOn([39300]),
+    envFileExists: false,
+    portFree: async () => false,
+  });
+  assert.equal(find(checks, ".env file").ok, false);
+  assert.equal(find(checks, "Gateway port").ok, false);
+});
+
+test("runDoctor - happy path is all ok", async () => {
+  const checks = await runDoctor({ ...base, env: { OPENROUTER_API_KEY: "k" }, fetchFn: fetchOn([39300]) });
+  assert.ok(checks.every((c) => c.ok), JSON.stringify(checks.filter((c) => !c.ok)));
+});

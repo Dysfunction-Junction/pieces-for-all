@@ -22,6 +22,7 @@ async function main() {
   await import("./identity.test.js");
   await import("./paths.test.js");
   await import("./opt-in.test.js");
+  await import("./doctor.test.js");
 }
 
 main().catch((err) => {

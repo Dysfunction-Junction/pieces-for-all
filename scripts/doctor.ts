@@ -1,0 +1,131 @@
+/**
+ * First-run diagnostics: `npm run doctor`
+ *
+ * Checks Node version, .env, PiecesOS reachability, reasoning provider, and the gateway port.
+ */
+
+import { existsSync } from "node:fs";
+import { createServer } from "node:net";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { loadEnv } from "../src/env.js";
+import { PiecesClient } from "../src/pieces.js";
+import { defaultCredentialCheck, type SubscriptionProvider } from "../src/subscription.js";
+
+export interface DoctorCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+  fix?: string;
+}
+
+export interface DoctorDeps {
+  env?: NodeJS.ProcessEnv;
+  fetchFn?: typeof fetch;
+  envFileExists?: boolean;
+  portFree?: (port: number) => Promise<boolean>;
+  credentialCheck?: (p: SubscriptionProvider) => boolean;
+}
+
+const CLI_PROVIDERS: SubscriptionProvider[] = ["claude", "codex", "antigravity"];
+const PIECES_CANDIDATES = ["http://127.0.0.1:39300", "http://127.0.0.1:1000"];
+
+function defaultPortFree(port: number): Promise<boolean> {
+  return new Promise((done) => {
+    const srv = createServer();
+    srv.once("error", () => done(false));
+    srv.listen(port, "127.0.0.1", () => srv.close(() => done(true)));
+  });
+}
+
+function nodeCheck(): DoctorCheck {
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  const ok = major > 20 || (major === 20 && minor >= 6);
+  return {
+    name: "Node.js",
+    ok,
+    detail: `v${process.versions.node}`,
+    fix: ok ? undefined : "Install Node.js 20.6 or newer from https://nodejs.org",
+  };
+}
+
+async function piecesCheck(env: NodeJS.ProcessEnv, fetchFn: typeof fetch): Promise<DoctorCheck> {
+  const configured = env.PIECES_BASE_URL?.trim();
+  const candidates = configured ? [configured] : PIECES_CANDIDATES;
+  for (const baseUrl of candidates) {
+    const result = await new PiecesClient({ baseUrl, fetchFn, timeoutMs: 1500 }).checkHealth(1500);
+    if (result.ok) {
+      const note = !configured && baseUrl !== PIECES_CANDIDATES[0] ? ` Set PIECES_BASE_URL=${baseUrl}.` : "";
+      return { name: "PiecesOS", ok: true, detail: `${baseUrl} version ${result.version ?? "unknown"}.${note}`.trim() };
+    }
+  }
+  return {
+    name: "PiecesOS",
+    ok: false,
+    detail: `No response from ${candidates.join(" or ")}`,
+    fix: "Start PiecesOS and wait about 30 seconds, or set PIECES_BASE_URL in .env to where it listens.",
+  };
+}
+
+function providerCheck(env: NodeJS.ProcessEnv, credentialCheck: (p: SubscriptionProvider) => boolean): DoctorCheck {
+  const choice = (env.REASONING_PROVIDER ?? "openrouter").trim().toLowerCase();
+  const hasKey = Boolean(env.OPENROUTER_API_KEY?.trim());
+  const signedIn = CLI_PROVIDERS.filter((p) => credentialCheck(p));
+  const name = "Reasoning provider";
+  const fix = "Run `npm run setup` to sign in or add an OpenRouter key.";
+
+  if ((CLI_PROVIDERS as string[]).includes(choice)) {
+    const ok = credentialCheck(choice as SubscriptionProvider);
+    return { name, ok, detail: ok ? `${choice} CLI signed in` : `${choice} CLI is not signed in`, fix: ok ? undefined : fix };
+  }
+  if (choice === "auto") {
+    const ok = signedIn.length > 0 || hasKey;
+    const sources = [...signedIn, ...(hasKey ? ["openrouter"] : [])].join(", ");
+    return { name, ok, detail: ok ? `auto: ${sources}` : "auto: nothing signed in and no OpenRouter key", fix: ok ? undefined : fix };
+  }
+  return {
+    name,
+    ok: hasKey,
+    detail: hasKey ? "OpenRouter key set" : "OPENROUTER_API_KEY is not set",
+    fix: hasKey ? undefined : fix,
+  };
+}
+
+export async function runDoctor(deps: DoctorDeps = {}): Promise<DoctorCheck[]> {
+  const env = deps.env ?? process.env;
+  const fetchFn = deps.fetchFn ?? fetch;
+  const envFileExists = deps.envFileExists ?? existsSync(resolve(process.cwd(), ".env"));
+  const portFree = deps.portFree ?? defaultPortFree;
+  const credentialCheck = deps.credentialCheck ?? defaultCredentialCheck;
+  const port = Number.parseInt(env.PORT ?? "", 10) || 39400;
+
+  const gatewayPortFree = await portFree(port);
+  return [
+    nodeCheck(),
+    {
+      name: ".env file",
+      ok: envFileExists,
+      detail: envFileExists ? "found" : "missing",
+      fix: envFileExists ? undefined : "Run `npm run setup` (or copy .env.example to .env).",
+    },
+    await piecesCheck(env, fetchFn),
+    providerCheck(env, credentialCheck),
+    {
+      name: "Gateway port",
+      ok: gatewayPortFree,
+      detail: gatewayPortFree ? `:${port} is free` : `:${port} is in use`,
+      fix: gatewayPortFree ? undefined : "Stop the other process, or set PORT in .env. (Already running the gateway? That is fine.)",
+    },
+  ];
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  loadEnv();
+  runDoctor().then((checks) => {
+    for (const c of checks) {
+      console.log(`${c.ok ? "OK  " : "FAIL"} ${c.name}: ${c.detail}`);
+      if (!c.ok && c.fix) console.log(`     Fix: ${c.fix}`);
+    }
+    process.exitCode = checks.every((c) => c.ok) ? 0 : 1;
+  });
+}
