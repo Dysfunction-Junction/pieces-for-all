@@ -1262,18 +1262,22 @@ test("Server /models/inventory - returns Desktop-shaped model inventory", async 
     assert.equal(postRes.body.tiers.balanced.variant, "BALANCED");
     assert.equal(postRes.body.tiers.accuracy.variant, "ACCURACY");
     assert.equal(postRes.body.platforms.length, 1);
-    const providers = postRes.body.platforms[0].providers.map((p: any) => p.provider);
-    assert.deepEqual(providers, ["ANTHROPIC", "OPENAI", "GOOGLE", "X_AI"]);
-    assert.ok(postRes.body.platforms[0].providers[0].models.length > 0);
 
-    // Desktop's ModelInventoryProviderEntry.fromJson reads schema/provider/tiers; each tier slot is a full Model
-    const anthropic = postRes.body.platforms[0].providers[0];
+    // Desktop's fromJson nesting: platforms[] -> credentials[] -> providers[]
+    const platform = postRes.body.platforms[0];
+    assert.equal(platform.platform, "OPENROUTER");
+    assert.equal(platform.credentials.length, 1);
+    assert.equal(typeof platform.credentials[0].credential, "object");
+    const entries = platform.credentials[0].providers;
+    assert.deepEqual(entries.map((p: any) => p.provider), ["ANTHROPIC", "OPENAI", "GOOGLE", "X_AI"]);
+
+    // ModelInventoryProviderEntry reads schema/provider/tiers; each tier slot is a full Model record
+    const anthropic = entries[0];
     assert.equal(anthropic.tiers.balanced.provider, "ANTHROPIC");
     assert.equal(anthropic.tiers.accuracy.type, "ACCURATE");
     assert.equal(typeof anthropic.tiers.balanced.id, "string");
     assert.equal(typeof anthropic.tiers.balanced.version, "string");
-    assert.equal(postRes.body.platforms[0].providers[3].tiers.balanced, null); // X_AI has no catalog model
-    assert.equal(postRes.body.providers.length, 4);
+    assert.equal(entries[3].tiers.balanced, null); // X_AI has no catalog model
 
     // Update selection via POST using Desktop's {platform, provider, variant} shape
     const updateRes = await makeLocalRequest(srv, {

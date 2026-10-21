@@ -1,15 +1,19 @@
 /**
  * Model inventory for the Pieces Desktop Copilot model selector.
  *
- * Desktop's ModelInventoryNotifier calls `/models/inventory` and reads:
- *   - selection: { platform, provider, variant, credential? }   (NOT a model id)
- *   - tiers:     { speed, balanced, accuracy }                  (variant -> selection)
- *   - platforms: [{ platform, relationship, providers: [{ provider, models }] }]
+ * Shape recovered from Desktop's compiled fromJson (app.so, decompiled with dae). The real nesting
+ * is platforms[] -> credentials[] -> providers[]:
+ *   ModelInventory{schema, platforms}
+ *   ModelInventoryPlatformEntry{schema, platform, credentials}
+ *   ModelInventoryCredentialEntry{schema, credential, providers}
+ *   ModelInventoryProviderEntry{schema, provider, tiers}
+ *   ModelInventoryTiers{schema, speed, balanced, accuracy, heavy}   (each slot is a full Model record)
+ * `credential` is an object in the snake_case form Desktop persists with its selection (a plain
+ * string makes Desktop fail deserialization). Desktop's log line `fetched N platforms, M providers`
+ * counts providers under credentials, so M>0 confirms the shape.
  *
- * Variant values (SPEED | BALANCED | ACCURACY) and the selection shape were taken from the
- * `model_inventory_selection` rows Desktop persists in pieces_client_sqlite.db. The nesting of
- * providers under platforms and the per-tier shape are inferred; Desktop's log line
- * `fetched N platforms, M providers` is the feedback signal when adjusting them.
+ * The user's selection is `{ platform, provider, variant }`, with variants SPEED | BALANCED |
+ * ACCURACY taken from the `model_inventory_selection` rows Desktop persists in its sqlite db.
  */
 
 import { AUTHORITATIVE_MODELS } from "./models-catalog.js";
@@ -79,25 +83,26 @@ export function buildModelInventory(selection: InventorySelection = DEFAULT_INVE
   const providerEntry = (provider: InventoryProvider) => ({
     schema: SCHEMA,
     provider,
-    platform: INVENTORY_PLATFORM,
-    relationship: "DIRECT",
-    available: true,
-    enabled: true,
-    status: "AVAILABLE",
-    credentials: [],
     // Each tier slot is a full Model record; X_AI has no catalog model, so its slots are null.
     tiers: {
       schema: SCHEMA,
       speed: pick(provider, "SPEED"),
-      fast: pick(provider, "SPEED"),
       balanced: pick(provider, "BALANCED"),
       accuracy: pick(provider, "ACCURACY"),
       heavy: pick(provider, "ACCURACY"),
     },
-    models: modelsFor(provider).map((m) => ({ schema: SCHEMA, id: m.id })),
   });
 
-  const providers = INVENTORY_PROVIDERS.map(providerEntry);
+  // Placeholder credential: the gateway holds the real OpenRouter key; Desktop never needs it.
+  const credential = {
+    schema: SCHEMA,
+    identifier: "local",
+    key_name: "local",
+    masked_api_key: "local",
+    provider: INVENTORY_PLATFORM,
+    credential_type: "API_KEY",
+  };
+
   const tier = (variant: InventoryVariant) => ({
     schema: SCHEMA,
     platform: INVENTORY_PLATFORM,
@@ -120,11 +125,8 @@ export function buildModelInventory(selection: InventorySelection = DEFAULT_INVE
         schema: SCHEMA,
         platform: INVENTORY_PLATFORM,
         relationship: "DIRECT",
-        providers,
-        credentials: [],
+        credentials: [{ schema: SCHEMA, credential, providers: INVENTORY_PROVIDERS.map(providerEntry) }],
       },
     ],
-    providers,
-    credentials: [],
   };
 }
