@@ -70,56 +70,56 @@ flowchart TD
 
 ---
 
-## 3. 3-Step Setup
+## 3. Setup
 
-### Step 1: Install Dependencies
+**You need:** Node.js 20.6 or newer, and PiecesOS installed and running on this machine.
+
 ```bash
-git clone <repo-url> pieces-for-all
+git clone https://github.com/Dysfunction-Junction/pieces-for-all.git
 cd pieces-for-all
 npm install
+npm run setup     # sign in to your subscriptions, add your OpenRouter key, set options
+npm run doctor    # checks Node, .env, PiecesOS, your provider, and the port
+npm start         # gateway at http://127.0.0.1:39400
 ```
 
-### Step 2: Choose how reasoning is paid for
+`npm run setup` walks through everything in one flow and writes `.env` for you. It never reads browser cookies or replays a web session:
 
-**Option A — OpenRouter API key** (pay per token):
+| Provider | How you sign in | Notes |
+|---|---|---|
+| Claude (Pro / Max) | `claude auth login` (setup can run it) | used through the official `claude` CLI, tools disabled |
+| ChatGPT (Plus / Pro) | `codex login` (setup can run it) | used through the official `codex` CLI, read-only |
+| Google AI Pro (Antigravity) | run `agy` once and sign in | used through the official `agy` CLI, plan mode in a sandbox |
+| OpenRouter | paste a key from https://openrouter.ai/keys | pay per token |
+| Perplexity, Grok | none | no subscription route; use their model slugs through OpenRouter (`OPENROUTER_MODEL`, see https://openrouter.ai/models) |
 
-```bash
-# Windows PowerShell:
-$env:OPENROUTER_API_KEY="sk-or-v1-your-key-here"
-$env:REASONING_PROVIDER="openrouter"
+Setup also asks (each has a default, press Enter to skip): the PiecesOS URL if it is not on `:39300`, a gateway access token, your name and email shown in Pieces Desktop, whether you run Ollama for semantic search, and on Windows two opt-in features described below.
 
-# Linux / macOS:
-export OPENROUTER_API_KEY="sk-or-v1-your-key-here"
-export REASONING_PROVIDER="openrouter"
-```
+### Doing it by hand
 
-**Option B — a subscription you already pay for** (no OpenRouter key):
+Copy `.env.example` to `.env` (`copy` on Windows, `cp` elsewhere) and fill in `REASONING_PROVIDER` and, for OpenRouter, `OPENROUTER_API_KEY`. `openrouter` is the default provider. `auto` tries Claude, then Codex, then Antigravity, then the OpenRouter key.
 
-The gateway calls the official CLI you are already signed into. It does not read browser cookies or replay a web session. Claude is started with tools disabled, Codex is read-only, and Antigravity runs in plan mode inside a sandbox.
+### Settings
 
-```bash
-# Claude Pro / Max, after `claude` has been signed in once:
-$env:REASONING_PROVIDER="claude"
+Every setting is an environment variable, usually kept in `.env`. The full list with defaults is in `.env.example`. The ones you are most likely to touch:
 
-# ChatGPT Plus / Pro, after `codex` has been signed in once:
-$env:REASONING_PROVIDER="codex"
+| Variable | Default | Effect |
+|---|---|---|
+| `REASONING_PROVIDER` | `openrouter` | `openrouter`, `claude`, `codex`, `antigravity`, or `auto` |
+| `OPENROUTER_API_KEY` | none | Your OpenRouter key |
+| `OPENROUTER_MODEL` | `meta-llama/llama-3.3-70b-instruct:free` | Model slug |
+| `PIECES_BASE_URL` | `http://127.0.0.1:39300` | Where PiecesOS listens |
+| `PORT` | `39400` | Gateway port |
+| `GATEWAY_TOKEN` | none | When set, `/ask` requires `Authorization: Bearer <token>` |
+| `PIECES_USER_NAME`, `PIECES_USER_EMAIL` | `Pieces User`, empty | Shown in Pieces Desktop |
+| `LOCAL_LTM_FILE` | `data/memories.jsonl` | Local memory file |
+| `EXOCORTEX_EMBEDDINGS` | `1` | Set `0` if you do not run Ollama |
+| `PIECES_DEEP_SEARCH` | `false` | Search every asset and summary; slow, can stall PiecesOS on a large library |
 
-# Antigravity, after `agy` has been signed in once:
-$env:REASONING_PROVIDER="antigravity"
+**Opt-in Windows features** (off unless set to `true`):
 
-# Claude, then Codex, then Antigravity, then the OpenRouter key:
-$env:REASONING_PROVIDER="auto"
-```
-
-*(Optional: `OPENROUTER_MODEL`, `CLAUDE_MODEL`, `CODEX_MODEL`, `ANTIGRAVITY_MODEL`, `GATEWAY_TOKEN`, or `OPENROUTER_ALLOWED_MODELS`.)*
-
-`openrouter` stays the default, so an existing OpenRouter setup keeps working until you set `REASONING_PROVIDER`.
-
-### Step 3: Run the Gateway
-```bash
-npm start
-```
-The gateway will start on `http://127.0.0.1:39400`.
+- `ENABLE_DESKTOP_WATCHER` captures the active window, PowerShell history and git repos into local memory. `PIECES_PROJECT_ROOTS` picks the folders scanned (default `~/projects` and `~/Desktop/projects`); `PIECES_USAGE_LOG` sets where activity is logged.
+- `PIECES_PORT_GUARDIAN` rewrites Pieces Desktop's port file so Desktop talks to this gateway. This edits another app's config, so leave it off unless you want that.
 
 ---
 
@@ -182,7 +182,7 @@ Example response:
 ```bash
 npm test
 ```
-Runs 60 unit and integration tests covering OpenRouter errors (401, 402, 429, timeouts, cancellation), subscription CLI routing, key privacy, PiecesOS readiness polling, offline fallbacks, DNS-rebinding / Host security, loopback origins, model allowlisting, and grounded response synthesis.
+Runs the unit and integration tests covering OpenRouter errors (401, 402, 429, timeouts, cancellation), subscription CLI routing, key privacy, PiecesOS readiness polling, offline fallbacks, DNS-rebinding / Host security, loopback origins, model allowlisting, and grounded response synthesis.
 
 ---
 
