@@ -7,6 +7,7 @@ function fetchOn(okPorts: number[]): typeof fetch {
     const url = String(input);
     const port = Number(new URL(url).port);
     if (!okPorts.includes(port)) throw new Error("ECONNREFUSED");
+    if (url.endsWith("/api/tags")) return Response.json({ models: [{ name: "nomic-embed-text:latest" }] });
     if (url.endsWith("/.well-known/health")) return new Response("ok:123", { status: 200 });
     return new Response("12.6.2", { status: 200 });
   }) as typeof fetch;
@@ -28,14 +29,14 @@ test("runDoctor - Pieces down fails with PIECES_BASE_URL fix", async () => {
 });
 
 test("runDoctor - Pieces on :1000 only is found", async () => {
-  const checks = await runDoctor({ ...base, env: { OPENROUTER_API_KEY: "k" }, fetchFn: fetchOn([1000]) });
+  const checks = await runDoctor({ ...base, env: { OPENROUTER_API_KEY: "k" }, fetchFn: fetchOn([1000, 11434]) });
   const c = find(checks, "PiecesOS");
   assert.equal(c.ok, true);
   assert.match(c.detail, /:1000/);
 });
 
 test("runDoctor - no key and no CLI sign-in fails provider check", async () => {
-  const checks = await runDoctor({ ...base, env: {}, fetchFn: fetchOn([39300]) });
+  const checks = await runDoctor({ ...base, env: {}, fetchFn: fetchOn([39300, 11434]) });
   assert.equal(find(checks, "Reasoning provider").ok, false);
 });
 
@@ -43,7 +44,7 @@ test("runDoctor - signed-in CLI satisfies auto provider", async () => {
   const checks = await runDoctor({
     ...base,
     env: { REASONING_PROVIDER: "auto" },
-    fetchFn: fetchOn([39300]),
+    fetchFn: fetchOn([39300, 11434]),
     credentialCheck: (p) => p === "claude",
   });
   assert.equal(find(checks, "Reasoning provider").ok, true);
@@ -53,7 +54,7 @@ test("runDoctor - missing .env and busy port are reported", async () => {
   const checks = await runDoctor({
     ...base,
     env: { OPENROUTER_API_KEY: "k" },
-    fetchFn: fetchOn([39300]),
+    fetchFn: fetchOn([39300, 11434]),
     envFileExists: false,
     portFree: async () => false,
   });
@@ -62,6 +63,16 @@ test("runDoctor - missing .env and busy port are reported", async () => {
 });
 
 test("runDoctor - happy path is all ok", async () => {
-  const checks = await runDoctor({ ...base, env: { OPENROUTER_API_KEY: "k" }, fetchFn: fetchOn([39300]) });
+  const checks = await runDoctor({ ...base, env: { OPENROUTER_API_KEY: "k" }, fetchFn: fetchOn([39300, 11434]) });
   assert.ok(checks.every((c) => c.ok), JSON.stringify(checks.filter((c) => !c.ok)));
+});
+
+test("runDoctor - Ollama down fails unless embeddings are turned off", async () => {
+  const down = await runDoctor({ ...base, env: { OPENROUTER_API_KEY: "k" }, fetchFn: fetchOn([39300]) });
+  const c = find(down, "Ollama embeddings");
+  assert.equal(c.ok, false);
+  assert.match(c.fix ?? "", /EXOCORTEX_EMBEDDINGS=0/);
+
+  const off = await runDoctor({ ...base, env: { OPENROUTER_API_KEY: "k", EXOCORTEX_EMBEDDINGS: "0" }, fetchFn: fetchOn([39300]) });
+  assert.equal(find(off, "Ollama embeddings").ok, true);
 });

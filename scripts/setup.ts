@@ -13,7 +13,7 @@ import { createServer } from "node:net";
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_OLLAMA_URL } from "../src/embeddings.js";
+import { DEFAULT_EMBED_MODEL, DEFAULT_OLLAMA_URL } from "../src/embeddings.js";
 import { PiecesClient } from "../src/pieces.js";
 import { defaultCredentialCheck, type SubscriptionProvider } from "../src/subscription.js";
 
@@ -120,13 +120,22 @@ function readEnvValue(content: string, key: string): string | undefined {
   return v ? v : undefined;
 }
 
-async function reachable(fetchFn: typeof fetch, url: string): Promise<boolean> {
-  try {
-    const res = await fetchFn(url, { signal: AbortSignal.timeout(1500) });
-    return res.ok;
-  } catch {
-    return false;
+export type OllamaStatus = { state: "down" } | { state: "up"; models: string[] };
+
+/** Asks Ollama for its installed models, with a generous timeout and one retry for a busy server. */
+export async function probeOllama(fetchFn: typeof fetch, baseUrl: string): Promise<OllamaStatus> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetchFn(`${baseUrl}/api/tags`, { signal: AbortSignal.timeout(5000) });
+      if (res.ok) {
+        const body = (await res.json()) as { models?: Array<{ name?: string }> };
+        return { state: "up", models: (body.models ?? []).map((m) => m.name ?? "") };
+      }
+    } catch {
+      // Retry once, then report down.
+    }
   }
+  return { state: "down" };
 }
 
 const yes = (answer: string, defaultYes: boolean) => {
@@ -207,9 +216,14 @@ export async function runSetup(deps: SetupDeps): Promise<void> {
   if (email) updates.PIECES_USER_EMAIL = email;
 
   const ollamaUrl = (existing("OLLAMA_URL") ?? DEFAULT_OLLAMA_URL).replace(/\/+$/, "");
-  if (!(await reachable(deps.fetchFn, `${ollamaUrl}/api/tags`))) {
-    updates.EXOCORTEX_EMBEDDINGS = "0";
-    log("Ollama is not running, so semantic memory search is turned off (EXOCORTEX_EMBEDDINGS=0). Install Ollama and remove that line to enable it.");
+  const embedModel = existing("EXOCORTEX_EMBED_MODEL") ?? DEFAULT_EMBED_MODEL;
+  const ollama = await probeOllama(deps.fetchFn, ollamaUrl);
+  if (ollama.state === "down") {
+    log(`Ollama is not answering at ${ollamaUrl}. Semantic memory search needs it; without it, search falls back to keywords.`);
+    const answer = await ask("embeddings", "Turn semantic search off for now (EXOCORTEX_EMBEDDINGS=0)? [Y/n]");
+    if (yes(answer, true)) updates.EXOCORTEX_EMBEDDINGS = "0";
+  } else if (!ollama.models.some((m) => m === embedModel || m.startsWith(`${embedModel}:`))) {
+    log(`Ollama is running but the embedding model is missing. Run: ollama pull ${embedModel}`);
   }
 
   if (deps.platform === "win32") {

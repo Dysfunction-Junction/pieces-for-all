@@ -9,6 +9,7 @@ import { createServer } from "node:net";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadEnv } from "../src/env.js";
+import { DEFAULT_EMBED_MODEL, DEFAULT_OLLAMA_URL } from "../src/embeddings.js";
 import { PiecesClient } from "../src/pieces.js";
 import { defaultCredentialCheck, type SubscriptionProvider } from "../src/subscription.js";
 
@@ -91,6 +92,32 @@ function providerCheck(env: NodeJS.ProcessEnv, credentialCheck: (p: Subscription
   };
 }
 
+async function ollamaCheck(env: NodeJS.ProcessEnv, fetchFn: typeof fetch): Promise<DoctorCheck> {
+  const name = "Ollama embeddings";
+  if (env.EXOCORTEX_EMBEDDINGS === "0") return { name, ok: true, detail: "turned off (EXOCORTEX_EMBEDDINGS=0)" };
+  const baseUrl = (env.OLLAMA_URL?.trim() || DEFAULT_OLLAMA_URL).replace(/\/+$/, "");
+  const model = env.EXOCORTEX_EMBED_MODEL?.trim() || DEFAULT_EMBED_MODEL;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetchFn(`${baseUrl}/api/tags`, { signal: AbortSignal.timeout(5000) });
+      if (!res.ok) continue;
+      const body = (await res.json()) as { models?: Array<{ name?: string }> };
+      const has = (body.models ?? []).some((m) => m.name === model || m.name?.startsWith(`${model}:`));
+      return has
+        ? { name, ok: true, detail: `${baseUrl} has ${model}` }
+        : { name, ok: false, detail: `${baseUrl} is running but ${model} is not installed`, fix: `Run: ollama pull ${model}` };
+    } catch {
+      // Retry once for a busy server.
+    }
+  }
+  return {
+    name,
+    ok: false,
+    detail: `No answer from ${baseUrl}`,
+    fix: "Start Ollama, or set EXOCORTEX_EMBEDDINGS=0 in .env to use keyword search only.",
+  };
+}
+
 export async function runDoctor(deps: DoctorDeps = {}): Promise<DoctorCheck[]> {
   const env = deps.env ?? process.env;
   const fetchFn = deps.fetchFn ?? fetch;
@@ -110,6 +137,7 @@ export async function runDoctor(deps: DoctorDeps = {}): Promise<DoctorCheck[]> {
     },
     await piecesCheck(env, fetchFn),
     providerCheck(env, credentialCheck),
+    await ollamaCheck(env, fetchFn),
     {
       name: "Gateway port",
       ok: gatewayPortFree,

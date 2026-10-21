@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { providerGuides, upsertEnv, normalizeKey, runSetup, type SetupDeps } from "../scripts/setup.js";
+import { providerGuides, upsertEnv, normalizeKey, probeOllama, runSetup, type SetupDeps } from "../scripts/setup.js";
 
 function parse(content: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -19,6 +19,7 @@ function fetchOn(okPorts: number[]): typeof fetch {
     const url = new URL(String(input));
     if (!okPorts.includes(Number(url.port))) throw new Error("ECONNREFUSED");
     if (url.pathname === "/.well-known/health") return new Response("ok:1", { status: 200 });
+    if (url.pathname === "/api/tags") return Response.json({ models: [{ name: "nomic-embed-text:latest" }] });
     return new Response("12.6.2", { status: 200 });
   }) as typeof fetch;
 }
@@ -117,6 +118,36 @@ test("runSetup - writes EXOCORTEX_EMBEDDINGS=0 when Ollama probe fails", async (
   const s = setup({ provider: "openrouter", token: "n" }, { fetchFn: fetchOn([39300]) });
   await runSetup(s.deps);
   assert.equal(parse(s.read()).EXOCORTEX_EMBEDDINGS, "0");
+});
+
+test("runSetup - keeps embeddings on when the user declines turning them off", async () => {
+  const s = setup({ provider: "openrouter", token: "n", embeddings: "n" }, { fetchFn: fetchOn([39300]) });
+  await runSetup(s.deps);
+  assert.equal(parse(s.read()).EXOCORTEX_EMBEDDINGS, undefined);
+});
+
+test("runSetup - Ollama up without the embedding model logs the pull command and writes nothing", async () => {
+  const fetchFn = (async (input: any) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/tags") return Response.json({ models: [{ name: "qwen3:4b" }] });
+    return fetchOn([39300])(input);
+  }) as typeof fetch;
+  const s = setup({ provider: "openrouter", token: "n" }, { fetchFn });
+  await runSetup(s.deps);
+  assert.equal(parse(s.read()).EXOCORTEX_EMBEDDINGS, undefined);
+  assert.ok(s.logs.some((l) => l.includes("ollama pull nomic-embed-text")));
+});
+
+test("probeOllama - retries once after a transient failure", async () => {
+  let calls = 0;
+  const fetchFn = (async () => {
+    calls++;
+    if (calls === 1) throw new Error("busy");
+    return Response.json({ models: [{ name: "nomic-embed-text:latest" }] });
+  }) as typeof fetch;
+  const status = await probeOllama(fetchFn, "http://127.0.0.1:11434");
+  assert.equal(status.state, "up");
+  assert.equal(calls, 2);
 });
 
 test("runSetup - offers :1000 when only it answers", async () => {
