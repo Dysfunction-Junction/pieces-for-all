@@ -23,17 +23,18 @@ import { createHash } from "node:crypto";
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
 import * as readline from "node:readline";
+import { usageLogPath, mem0Script } from "./paths.js";
 import { OllamaEmbedder, VectorCache } from "./embeddings.js";
 
 const execAsync = promisify(exec);
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
-const USAGE_LOG = resolve(process.env.USERPROFILE || "C:/Users/micha", ".claude/pieces-usage-log.jsonl");
+const USAGE_LOG = usageLogPath();
 const MEMORIES_FILE = resolve(ROOT, "data/memories.jsonl");
 const VEC_FILE = resolve(ROOT, "data/memories.jsonl.vec.jsonl");
 const STATE_FILE = resolve(ROOT, "data/refiner-state.json");
-const MEM0_SCRIPT = "C:/Users/micha/.agents/skills/mem0/mem0.js";
+const MEM0_SCRIPT = mem0Script();
 
 interface TelemetryEvent {
   type?: string;
@@ -116,6 +117,11 @@ export async function runRefiner(): Promise<{
   }
 
   const syncedHashes = new Set(state.syncedMilestoneHashes || []);
+
+  if (!USAGE_LOG) {
+    console.log("[Continuous Refiner] No usage log path (set PIECES_USAGE_LOG or HOME); nothing to refine.");
+    return { processed: 0, suppressed: 0, refinedCount: 0, newMemories: 0 };
+  }
 
   const fileStream = createReadStream(USAGE_LOG, "utf-8");
   const rl = readline.createInterface({ input: fileStream, crlfDelay: Infinity });
@@ -465,7 +471,7 @@ export async function runRefiner(): Promise<{
   }
 
   // Sync high-signal milestones to shared Mem0 store
-  for (const milestone of milestonesToSyncToMem0) {
+  for (const milestone of MEM0_SCRIPT ? milestonesToSyncToMem0 : []) {
     const h = hashOf(milestone);
     if (!syncedHashes.has(h)) {
       try {

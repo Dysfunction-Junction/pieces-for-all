@@ -10,6 +10,7 @@
  * Solves the post-sunset gap where only phone telemetry was reaching PiecesOS.
  */
 
+import { usageLogPath, projectRoots, powershellHistoryPath } from "./paths.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { appendFile, readFile, mkdir } from "node:fs/promises";
@@ -47,7 +48,7 @@ export interface DesktopCollectorOptions {
 
 export class DesktopCollector {
   private piecesBaseUrl: string;
-  private usageLogPath: string;
+  private usageLogPath: string | null;
   private localLtm?: LocalLTM;
   private pollIntervalMs: number;
   private fetchFn: typeof fetch;
@@ -65,18 +66,12 @@ export class DesktopCollector {
 
   constructor(options: DesktopCollectorOptions = {}) {
     this.piecesBaseUrl = options.piecesBaseUrl ?? "http://127.0.0.1:39300";
-    this.usageLogPath =
-      options.usageLogPath ??
-      resolve(process.env.USERPROFILE || "C:/Users/micha", ".claude/pieces-usage-log.jsonl");
+    this.usageLogPath = options.usageLogPath ?? usageLogPath();
     this.localLtm = options.localLtm;
     this.pollIntervalMs = options.pollIntervalMs ?? 10000;
     this.fetchFn = options.fetchFn ?? fetch;
 
-    const userProfile = process.env.USERPROFILE || "C:/Users/micha";
-    this.projectRoots = options.projectRoots ?? [
-      resolve(userProfile, "projects"),
-      resolve(userProfile, "Desktop/projects"),
-    ];
+    this.projectRoots = options.projectRoots ?? projectRoots();
   }
 
   public getStatus() {
@@ -224,11 +219,8 @@ export class DesktopCollector {
    */
   public async getRecentShellCommands(limit = 5): Promise<string[]> {
     try {
-      const historyPath = resolve(
-        process.env.APPDATA || "C:/Users/micha/AppData/Roaming",
-        "Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt"
-      );
-      if (!existsSync(historyPath)) return [];
+      const historyPath = powershellHistoryPath();
+      if (!historyPath || !existsSync(historyPath)) return [];
       const content = await readFile(historyPath, "utf-8");
       const lines = content
         .split("\n")
@@ -402,11 +394,13 @@ export class DesktopCollector {
     }
 
     // 2. Append to pieces-usage-log.jsonl
-    try {
-      await mkdir(dirname(this.usageLogPath), { recursive: true });
-      await appendFile(this.usageLogPath, JSON.stringify(event) + "\n", "utf-8");
-    } catch (err) {
-      console.warn("[DesktopCollector] Usage log write warning:", err);
+    if (this.usageLogPath) {
+      try {
+        await mkdir(dirname(this.usageLogPath), { recursive: true });
+        await appendFile(this.usageLogPath, JSON.stringify(event) + "\n", "utf-8");
+      } catch (err) {
+        console.warn("[DesktopCollector] Usage log write warning:", err);
+      }
     }
 
     // 3. Add to LocalLTM

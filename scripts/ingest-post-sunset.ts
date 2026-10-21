@@ -9,6 +9,7 @@
  * Indexed with Ollama nomic-embed-text:latest into data/memories.jsonl.vec.jsonl.
  */
 
+import { usageLogPath } from "../src/paths.js";
 import { createReadStream } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve, dirname } from "node:path";
@@ -19,7 +20,7 @@ import { OllamaEmbedder, VectorCache } from "../src/embeddings.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
-const USAGE_LOG = resolve(process.env.USERPROFILE || "C:/Users/micha", ".claude/pieces-usage-log.jsonl");
+const USAGE_LOG = usageLogPath();
 const MEMORIES_FILE = resolve(ROOT, "data/memories.jsonl");
 const VEC_FILE = resolve(ROOT, "data/memories.jsonl.vec.jsonl");
 
@@ -82,6 +83,10 @@ function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
 }
 
 async function run() {
+  if (!USAGE_LOG) {
+    console.error("No usage log path: set PIECES_USAGE_LOG or HOME/USERPROFILE.");
+    process.exit(1);
+  }
   console.log("=== Post-Sunset Telemetry Ingestion Pipeline (Pieces Taxonomy) ===");
   console.log("Source:", USAGE_LOG);
   console.log("Target:", MEMORIES_FILE);
