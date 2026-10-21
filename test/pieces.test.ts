@@ -476,3 +476,31 @@ test("PiecesClient.findSummaryModel - prefers an ACCURACY model and returns null
   const down = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: (async () => { throw new Error("refused"); }) as typeof fetch });
   assert.equal(await down.findSummaryModel(), null);
 });
+
+test("PiecesClient.fetchEventsForSummary - batches ids, reads nested lists, uses created time", async () => {
+  const calls: string[] = [];
+  const mockFetch: typeof fetch = async (url, init) => {
+    const u = String(url);
+    calls.push(u);
+    if (u.includes("/workstream_events/identifiers")) {
+      return new Response(JSON.stringify({ iterable: Array.from({ length: 120 }, (_, i) => ({ id: `e${i}` })) }), { status: 200 });
+    }
+    const ids: string[] = JSON.parse(String(init?.body)).workstreamEvents.iterable.map((x: any) => x.id);
+    return new Response(
+      JSON.stringify({ workstreamEvents: { iterable: ids.map((id) => ({ id, readable: `line ${id}`, created: { value: "2026-10-21T10:00:00Z" }, updated: { value: "2026-11-01T00:00:00Z" } })) } }),
+      { status: 200 }
+    );
+  };
+  const client = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: mockFetch });
+  const events = await client.fetchEventsForSummary(120);
+  assert.equal(events.length, 120);
+  assert.equal(events[0].timestamp, "2026-10-21T10:00:00Z");
+  assert.equal(calls.filter((c) => c.includes("batch/fetch")).length, 3); // 50 + 50 + 20
+});
+
+test("PiecesClient.fetchEventsForSummary - throws instead of returning an empty list when PiecesOS fails", async () => {
+  const down = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: (async () => new Response("no", { status: 500 })) as typeof fetch });
+  await assert.rejects(() => down.fetchEventsForSummary(50), /500|events/i);
+  const refused = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: (async () => { throw new Error("refused"); }) as typeof fetch });
+  await assert.rejects(() => refused.fetchEventsForSummary(50), /refused/);
+});

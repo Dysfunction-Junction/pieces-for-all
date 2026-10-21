@@ -855,6 +855,47 @@ export class PiecesClient {
   }
 
   /**
+   * Recent workstream events for building a summary. Unlike fetchRecentEvents this reads a wide window,
+   * uses each event's created time, and throws when PiecesOS fails, so a slow or failed fetch can never
+   * be mistaken for "no activity".
+   */
+  async fetchEventsForSummary(
+    limit = 200,
+    options: { signal?: AbortSignal } = {}
+  ): Promise<Array<{ id: string; readable: string; timestamp?: string }>> {
+    const idRes = await this.request(
+      `/workstream_events/identifiers?limit=${Math.min(Math.max(limit, 1), 500)}`,
+      { signal: options.signal },
+      30000
+    );
+    if (!idRes.ok) throw new Error(`PiecesOS workstream events list failed: HTTP ${idRes.status}`);
+    const ids = readIterable(await idRes.json())
+      .map((e) => e.id)
+      .filter((id): id is string => typeof id === "string" && id.length > 0);
+
+    const events: Array<{ id: string; readable: string; timestamp?: string }> = [];
+    for (let i = 0; i < ids.length; i += 50) {
+      const res = await this.request(
+        "/workstream_events/batch/fetch?transferables=false",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ workstreamEvents: { iterable: ids.slice(i, i + 50).map((id) => ({ id })) } }),
+          signal: options.signal,
+        },
+        30000
+      );
+      if (!res.ok) throw new Error(`PiecesOS workstream events fetch failed: HTTP ${res.status}`);
+      for (const e of readIterable(await res.json()) as WorkstreamEvent[]) {
+        if (typeof e.readable === "string" && e.readable.trim().length > 0) {
+          events.push({ id: e.id ?? "", readable: e.readable, timestamp: e.created?.value ?? e.updated?.value });
+        }
+      }
+    }
+    return events;
+  }
+
+  /**
    * Save a finished summary (for example a Standup) as a workstream summary, so Desktop lists it.
    * POST /workstream_summaries/create takes a SeededWorkstreamSummary.
    */

@@ -174,3 +174,52 @@ test("runPipeline - zero events still runs, with the no-activity prompt", async 
   await runPipeline(d, parsePipelineRequest(STANDUP_MSG)!);
   assert.match(prompts[0].user, /no recorded activity/i);
 });
+
+import { selectSummaryEvents } from "../src/pipelines.js";
+
+const NOW = new Date("2026-10-21T18:00:00Z");
+const ev = (id: string, readable: string, createdIso: string) => ({ id, readable, timestamp: createdIso });
+
+test("selectSummaryEvents - keeps the last 48h, newest first, drops older and future-dated events", () => {
+  const out = selectSummaryEvents(
+    [
+      ev("old", "[Windows · Shell] Executed command: `old`", "2026-10-18T10:00:00Z"),
+      ev("a", "[Windows · Shell] Executed command: `a`", "2026-10-21T12:00:00Z"),
+      ev("b", "[Windows · Shell] Executed command: `b`", "2026-10-20T12:00:00Z"),
+      ev("future", "[Windows · Shell] Executed command: `future`", "2026-11-13T15:00:00Z"),
+    ],
+    { now: NOW, sinceHours: 48, limit: 60 }
+  );
+  assert.deepEqual(out.map((e) => e.id), ["a", "b"]);
+});
+
+test("selectSummaryEvents - drops calendar sync noise and exact duplicate lines", () => {
+  const out = selectSummaryEvents(
+    [
+      ev("c1", "Google Calendar Event: Zoom Status: confirmed", "2026-10-21T12:00:00Z"),
+      ev("t1", "[Windows · Terminal] Active session: PowerShell", "2026-10-21T12:00:00Z"),
+      ev("t2", "[Windows · Terminal] Active session: PowerShell", "2026-10-21T11:59:00Z"),
+    ],
+    { now: NOW, sinceHours: 48, limit: 60 }
+  );
+  assert.deepEqual(out.map((e) => e.id), ["t1"]);
+});
+
+test("selectSummaryEvents - caps per kind so commits cannot crowd out everything else, and caps the total", () => {
+  const commits = Array.from({ length: 40 }, (_, i) =>
+    ev(`g${i}`, `[Windows · Git] Committed in proj: "c${i}"`, new Date(NOW.getTime() - i * 60_000).toISOString())
+  );
+  const others = [
+    ev("s1", "[Windows · Shell] Executed command: `npm test`", "2026-10-21T10:00:00Z"),
+    ev("b1", "[Windows · Browser] Viewing docs", "2026-10-21T09:00:00Z"),
+  ];
+  const out = selectSummaryEvents([...commits, ...others], { now: NOW, sinceHours: 48, limit: 60 });
+  assert.equal(out.filter((e) => e.readable.includes("Git")).length, 20);
+  assert.ok(out.some((e) => e.id === "s1") && out.some((e) => e.id === "b1"));
+  assert.equal(selectSummaryEvents(commits, { now: NOW, sinceHours: 48, limit: 5 }).length, 5);
+});
+
+test("selectSummaryEvents - events without a usable timestamp are kept as undated, not dropped", () => {
+  const out = selectSummaryEvents([ev("u", "[Windows · Browser] Viewing docs", "")], { now: NOW, sinceHours: 48, limit: 60 });
+  assert.equal(out.length, 1);
+});

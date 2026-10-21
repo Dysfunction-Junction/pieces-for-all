@@ -23,7 +23,14 @@ async function fakePieces(): Promise<{ server: Server; port: number; created: an
       };
       const url = req.url ?? "";
       if (url.startsWith("/workstream_events/identifiers")) {
-        return json({ iterable: [{ id: "e1", readable: "Edited src/auth.ts", created: { value: "2026-10-21T14:00:00Z" } }] });
+        return json({ iterable: [{ id: "e1" }] });
+      }
+      if (url.startsWith("/workstream_events/batch/fetch")) {
+        return json({
+          workstreamEvents: {
+            iterable: [{ id: "e1", readable: "[Windows · Shell] Executed command: `npm test`", created: { value: new Date().toISOString() } }],
+          },
+        });
       }
       if (url.startsWith("/models")) return json({ iterable: [{ id: "m1", type: "ACCURACY", usage: "CODE_CONVERSATION", name: "M" }] });
       if (url.startsWith("/workstream_summaries/create")) {
@@ -128,6 +135,7 @@ test("/pipeline/stream - a STANDUP request is answered locally and saved to Piec
     assert.equal(created.length, 1);
     assert.equal(created[0].name, "Standup Update (Oct 21)");
     assert.equal(created[0].annotations[0].type, "SUMMARY");
+    assert.deepEqual(created[0].events.iterable.map((e: any) => e.id), ["e1"]);
   });
 });
 

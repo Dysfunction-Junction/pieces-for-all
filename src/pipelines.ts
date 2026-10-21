@@ -44,7 +44,8 @@ export interface PipelineDeps {
   now?: () => Date;
 }
 
-const EVENT_LIMIT = 30;
+const EVENT_LIMIT = 60;
+const PER_KIND_CAP = 20;
 const DESCRIPTION_MAX = 400;
 const SCHEMA = { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" };
 
@@ -249,4 +250,40 @@ export async function runPipeline(deps: PipelineDeps, request: PipelineRequest):
   const saved = await deps.createSummary(seed);
   if (!saved.ok) throw new Error(`Could not save the summary to PiecesOS: ${saved.error}`);
   return { id: saved.id };
+}
+
+/**
+ * Picks the events worth summarizing: recent, deduplicated, newest first, with calendar re-syncs dropped
+ * and each kind (git, terminal, browser, ...) capped so one noisy source cannot crowd out the rest.
+ */
+export function selectSummaryEvents(
+  events: PipelineEvent[],
+  options: { now: Date; sinceHours: number; limit: number }
+): PipelineEvent[] {
+  const earliest = options.now.getTime() - options.sinceHours * 3_600_000;
+  const latest = options.now.getTime() + 3_600_000; // events dated in the future are not activity
+  const seen = new Set<string>();
+  const perKind = new Map<string, number>();
+
+  const dated = events
+    .map((event) => ({ event, time: Date.parse(event.timestamp ?? "") }))
+    .filter(({ event, time }) => {
+      if (!event.readable || event.readable.startsWith("Google Calendar")) return false;
+      if (Number.isNaN(time)) return true; // undated: keep, sorted last
+      return time >= earliest && time <= latest;
+    })
+    .sort((a, b) => (Number.isNaN(b.time) ? -Infinity : b.time) - (Number.isNaN(a.time) ? -Infinity : a.time));
+
+  const picked: PipelineEvent[] = [];
+  for (const { event } of dated) {
+    const line = event.readable.replace(/\s+/g, " ").trim().toLowerCase();
+    if (seen.has(line)) continue;
+    const kind = /^\[Windows · ([^\]]+)\]/.exec(event.readable)?.[1] ?? "other";
+    if ((perKind.get(kind) ?? 0) >= PER_KIND_CAP) continue;
+    seen.add(line);
+    perKind.set(kind, (perKind.get(kind) ?? 0) + 1);
+    picked.push(event);
+    if (picked.length >= options.limit) break;
+  }
+  return picked;
 }

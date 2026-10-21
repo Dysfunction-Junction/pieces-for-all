@@ -46,6 +46,7 @@ import { PortGuardian } from "./port-guardian.js";
 import {
   parsePipelineRequest,
   runPipeline,
+  selectSummaryEvents,
   initializedFrame,
   completedFrame,
   failedFrame,
@@ -1917,7 +1918,8 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
   // One-click summaries (Standup, recaps). PiecesOS can no longer run these itself since the Pieces cloud
   // shut down (it answers 595), so the gateway runs them with the configured reasoning provider.
   const pipelineDeps: PipelineDeps = {
-    fetchEvents: (limit) => pieces.fetchRecentEvents(limit),
+    fetchEvents: async (limit) =>
+      selectSummaryEvents(await pieces.fetchEventsForSummary(200), { now: new Date(), sinceHours: 48, limit }),
     findModel: () => pieces.findSummaryModel(),
     createSummary: (seed) => pieces.createWorkstreamSummary(seed),
     chat: (userPrompt, systemPrompt) => chatForSelection(userPrompt, systemPrompt),
@@ -2109,7 +2111,9 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
               continue;
             }
             if (frame.opcode !== 1) continue;
-            const request = parsePipelineRequest(frame.payload.toString("utf8"));
+            const messageText = frame.payload.toString("utf8");
+            console.log(`[gateway] pipeline request: ${messageText.slice(0, 600)}`);
+            const request = parsePipelineRequest(messageText);
             if (!request) continue;
             const requestId = randomUUID();
             console.log(`[gateway] local pipeline ${request.pipeline} started (${requestId})`);
