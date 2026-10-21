@@ -220,12 +220,15 @@ export async function runSetup(deps: SetupDeps): Promise<void> {
     log("PiecesOS did not answer on the usual ports. Start it, or enter where it listens.");
     const answer = (await ask("piecesUrl", `PiecesOS URL (Enter to keep ${configuredPieces ?? DEFAULT_PIECES_URL}):`)).trim();
     if (answer) {
+      let valid = false;
       try {
-        new URL(answer);
-        updates.PIECES_BASE_URL = answer;
+        const protocol = new URL(answer).protocol;
+        valid = protocol === "http:" || protocol === "https:";
       } catch {
-        log(`Ignoring "${answer}": not a valid URL.`);
+        valid = false;
       }
+      if (valid) updates.PIECES_BASE_URL = answer;
+      else log(`Ignoring "${answer}": enter a full http:// or https:// URL.`);
     }
   } else if (!configuredPieces && foundPieces !== DEFAULT_PIECES_URL) {
     const answer = (await ask("piecesUrl", `PiecesOS answered at ${foundPieces}. Use it? [${foundPieces}]`, { defaultValue: foundPieces })).trim();
@@ -277,6 +280,10 @@ export async function runSetup(deps: SetupDeps): Promise<void> {
 
   const configuredPort = existing("PORT");
   const port = configuredPort && isValidPort(configuredPort) ? Number(configuredPort) : DEFAULT_GATEWAY_PORT;
+  if (configuredPort && !isValidPort(configuredPort)) {
+    log(`Existing PORT "${configuredPort}" is not a valid port; using ${port}.`);
+    updates.PORT = String(port);
+  }
   if (!(await deps.portFree(port))) {
     const answer = (await ask("port", `Port ${port} is in use. Gateway port to use instead:`)).trim();
     if (isValidPort(answer)) updates.PORT = answer;
@@ -284,14 +291,14 @@ export async function runSetup(deps: SetupDeps): Promise<void> {
   }
 
   content = upsertEnv(content, updates);
-  writeFileSync(deps.envPath, content, { mode: 0o600 });
-  if (deps.platform !== "win32") {
+  if (deps.platform !== "win32" && existsSync(deps.envPath)) {
     try {
       chmodSync(deps.envPath, 0o600);
     } catch {
       // Best effort: the file may be on a filesystem without POSIX modes.
     }
   }
+  writeFileSync(deps.envPath, content, { mode: 0o600 });
   const keys = Object.keys(updates).map((k) => (k === "OPENROUTER_API_KEY" || k === "GATEWAY_TOKEN" ? `${k} (hidden)` : k));
   log(`\nSaved ${keys.join(", ")} to ${deps.envPath}`);
   log("Next: npm run doctor");
@@ -351,8 +358,14 @@ function createTerminalAsk(): { ask: SetupDeps["ask"]; close: () => void; pause:
       }),
     close: () => rl.close(),
     // Hand the terminal to a child process (e.g. a CLI login) and take it back afterwards.
-    pause: () => rl.pause(),
-    resume: () => rl.resume(),
+    pause: () => {
+      rl.pause();
+      if (process.stdin.isTTY) process.stdin.setRawMode(false);
+    },
+    resume: () => {
+      if (process.stdin.isTTY) process.stdin.setRawMode(true);
+      rl.resume();
+    },
   };
 }
 

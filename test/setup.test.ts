@@ -235,3 +235,25 @@ test("runSetup - .env is owner-only on POSIX", { skip: process.platform === "win
   await runSetup(s.deps);
   assert.equal(statSync(s.envPath).mode & 0o777, 0o600);
 });
+
+test("runSetup - repairs an invalid existing PORT even when the default port is free", async () => {
+  const s = setup({ provider: "openrouter", token: "n" });
+  writeFileSync(s.envPath, "PORT=39400junk" + String.fromCharCode(10));
+  await runSetup(s.deps);
+  assert.equal(parse(s.read()).PORT, "39400");
+});
+
+test("runSetup - rejects non-http PiecesOS URLs", async () => {
+  for (const bad of ["localhost:4242", "file:///etc/passwd", "mailto:a@b.c"]) {
+    const s = setup({ piecesUrl: bad, provider: "openrouter", token: "n" }, { fetchFn: fetchOn([]) });
+    await runSetup(s.deps);
+    assert.equal(parse(s.read()).PIECES_BASE_URL, undefined, bad);
+  }
+});
+
+test("runSetup - an existing world-readable .env is tightened before secrets are written", { skip: process.platform === "win32" }, async () => {
+  const s = setup({ provider: "openrouter", key: "sk-or-v1-x", token: "n" });
+  writeFileSync(s.envPath, "A=1" + String.fromCharCode(10), { mode: 0o644 });
+  await runSetup(s.deps);
+  assert.equal(statSync(s.envPath).mode & 0o777, 0o600);
+});

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, existsSync, readdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadIdentity } from "../src/identity.js";
@@ -67,6 +67,18 @@ test("loadIdentity - warns when the identity cannot be saved", () => {
   }
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /identity/i);
+});
+
+test("loadIdentity - a corrupt identity.json is repaired on disk, not just in memory", () => {
+  for (const bad of ["", "{not json", '{"userId":1,"subscriptionId":2}']) {
+    const dataDir = mkdtempSync(join(tmpdir(), "pfa-id-"));
+    writeFileSync(join(dataDir, "identity.json"), bad);
+    const first = loadIdentity({ dataDir, env: {} });
+    const second = loadIdentity({ dataDir, env: {} });
+    assert.equal(first.userId, second.userId);
+    assert.equal(JSON.parse(readFileSync(join(dataDir, "identity.json"), "utf-8")).userId, first.userId);
+    assert.deepEqual(readdirSync(dataDir), ["identity.json"]);
+  }
 });
 
 test("getDefaultUserProfile - contains no author identity", () => {

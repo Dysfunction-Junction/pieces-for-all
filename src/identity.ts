@@ -7,7 +7,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -54,8 +54,13 @@ export function loadIdentity(options: { dataDir?: string; env?: NodeJS.ProcessEn
         linkSync(temp, file);
       } catch (err) {
         const winner = readIds(file);
-        if (!winner) throw err;
-        ids = winner;
+        if (winner) {
+          ids = winner;
+        } else {
+          // The existing file is corrupt, or this filesystem has no hard links: replace it atomically.
+          renameSync(temp, file);
+          ids = readIds(file) ?? ids;
+        }
       }
     } catch (err) {
       console.warn(`[pieces-for-all] Could not save identity to ${file}; using a temporary one for this run:`, err instanceof Error ? err.message : err);
