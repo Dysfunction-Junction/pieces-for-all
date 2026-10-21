@@ -21,6 +21,7 @@ async function main() {
   await import("./port-guardian.test.js");
   await import("./identity.test.js");
   await import("./paths.test.js");
+  await import("./opt-in.test.js");
 }
 
 main().catch((err) => {

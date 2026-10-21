@@ -771,7 +771,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
   const portGuardian =
     config.portGuardian !== undefined
       ? config.portGuardian
-      : process.env.PIECES_PORT_GUARDIAN !== "false"
+      : process.env.PIECES_PORT_GUARDIAN === "true"
         ? new PortGuardian({ targetPort: config.port ?? (process.env.PORT ? parseInt(process.env.PORT, 10) : DEFAULT_PORT) })
         : null;
   const memoryLogPath = config.memoryLogPath ?? DEFAULT_MEMORY_LOG;
@@ -2246,8 +2246,12 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
         console.log("[pieces-for-all] Notice: No GATEWAY_TOKEN configured; loopback callers can access /ask without auth.");
       }
 
-      // Start desktop context watcher if enabled (default true)
-      if (process.env.ENABLE_DESKTOP_WATCHER !== "false") {
+      // Desktop context watcher is opt-in and Windows-only
+      if (process.env.ENABLE_DESKTOP_WATCHER !== "true") {
+        console.log("[pieces-for-all] Desktop context watcher is off (set ENABLE_DESKTOP_WATCHER=true to enable).");
+      } else if (process.platform !== "win32") {
+        console.log("[pieces-for-all] Desktop context watcher is Windows-only; skipping.");
+      } else {
         try {
           desktopCollector.start();
           console.log("[pieces-for-all] Windows Desktop Context Watcher started.");
@@ -2257,7 +2261,9 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
       }
 
       // Start port guardian with verified actual listening port
-      if (portGuardian && process.env.PIECES_PORT_GUARDIAN !== "false") {
+      if (process.env.PIECES_PORT_GUARDIAN !== "true") {
+        console.log("[pieces-for-all] Port Guardian is off (set PIECES_PORT_GUARDIAN=true to have it point Pieces Desktop at this gateway).");
+      } else if (portGuardian) {
         try {
           portGuardian.setTargetPort(actualPort);
           portGuardian.start();
