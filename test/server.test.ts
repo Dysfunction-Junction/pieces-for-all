@@ -1266,6 +1266,15 @@ test("Server /models/inventory - returns Desktop-shaped model inventory", async 
     assert.deepEqual(providers, ["ANTHROPIC", "OPENAI", "GOOGLE", "X_AI"]);
     assert.ok(postRes.body.platforms[0].providers[0].models.length > 0);
 
+    // Desktop's ModelInventoryProviderEntry.fromJson reads schema/provider/tiers; each tier slot is a full Model
+    const anthropic = postRes.body.platforms[0].providers[0];
+    assert.equal(anthropic.tiers.balanced.provider, "ANTHROPIC");
+    assert.equal(anthropic.tiers.accuracy.type, "ACCURATE");
+    assert.equal(typeof anthropic.tiers.balanced.id, "string");
+    assert.equal(typeof anthropic.tiers.balanced.version, "string");
+    assert.equal(postRes.body.platforms[0].providers[3].tiers.balanced, null); // X_AI has no catalog model
+    assert.equal(postRes.body.providers.length, 4);
+
     // Update selection via POST using Desktop's {platform, provider, variant} shape
     const updateRes = await makeLocalRequest(srv, {
       method: "POST",
