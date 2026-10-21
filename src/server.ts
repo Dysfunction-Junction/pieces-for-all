@@ -1920,6 +1920,7 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
   server.timeout = 0;
 
   server.on("upgrade", (req: IncomingMessage, clientSocket: Duplex, head: Buffer) => {
+    console.log(`[gateway] WS UPGRADE: ${req.url}`);
     let targetPort = 39300;
     try {
       const parsedPiecesUrl = new URL(pieces.getBaseUrl());

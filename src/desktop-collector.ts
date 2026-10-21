@@ -13,7 +13,8 @@
 import { usageLogPath, projectRoots, powershellHistoryPath } from "./paths.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { appendFile, readFile, mkdir } from "node:fs/promises";
+import { appendFile, readFile, writeFile, mkdir } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -44,6 +45,12 @@ export interface DesktopCollectorOptions {
   pollIntervalMs?: number;
   fetchFn?: typeof fetch;
   projectRoots?: string[];
+  /** Where the backfill remembers what it already sent (default: data/desktop-backfill.json). */
+  backfillStatePath?: string;
+  /** Most events one backfill run may send, so a big history cannot flood PiecesOS (default 50). */
+  backfillMaxEvents?: number;
+  /** Pause between backfill writes, in ms (default 500). */
+  backfillDelayMs?: number;
 }
 
 export class DesktopCollector {
@@ -53,6 +60,9 @@ export class DesktopCollector {
   private pollIntervalMs: number;
   private fetchFn: typeof fetch;
   private projectRoots: string[];
+  private backfillStatePath: string;
+  private backfillMaxEvents: number;
+  private backfillDelayMs: number;
 
   private timer: NodeJS.Timeout | null = null;
   private running = false;
@@ -72,6 +82,10 @@ export class DesktopCollector {
     this.fetchFn = options.fetchFn ?? fetch;
 
     this.projectRoots = options.projectRoots ?? projectRoots();
+    this.backfillStatePath =
+      options.backfillStatePath ?? resolve(dirname(fileURLToPath(import.meta.url)), "../data/desktop-backfill.json");
+    this.backfillMaxEvents = options.backfillMaxEvents ?? 50;
+    this.backfillDelayMs = options.backfillDelayMs ?? 500;
   }
 
   public getStatus() {
@@ -470,40 +484,73 @@ export class DesktopCollector {
    * understands recent development work across all active workspaces.
    */
   public async backfillRecentDesktopContext(): Promise<number> {
-    const now = new Date();
-    const cutoff = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000); // last 7 days
+    const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000); // last 7 days
+    const seen = await this.loadBackfillSeen();
+    const keyOf = (kind: string, ...parts: string[]) =>
+      createHash("sha1").update([kind, ...parts].join("|")).digest("hex");
 
-    const gitActivity = await this.getRecentGitActivity();
-    let count = 0;
-
-    for (const item of gitActivity) {
+    const candidates: Array<{ key: string; event: DesktopEvent }> = [];
+    for (const item of await this.getRecentGitActivity()) {
       const commitDate = new Date(item.date);
-      if (commitDate >= cutoff) {
-        const readable = `[Windows · Git] Committed in ${item.project}: "${item.message}" (${commitDate.toLocaleDateString()})`;
-        await this.ingestDesktopEvent({
-          id: `desktop-backfill-git-${count}-${Date.now()}`,
+      if (commitDate < cutoff) continue;
+      const key = keyOf("git", item.project, item.date, item.message);
+      if (seen.has(key)) continue;
+      candidates.push({
+        key,
+        event: {
+          id: `desktop-backfill-git-${key.slice(0, 12)}`,
           type: "desktop_telemetry",
           timestamp: item.date,
-          readable,
+          readable: `[Windows · Git] Committed in ${item.project}: "${item.message}" (${commitDate.toLocaleDateString()})`,
           gitActivity: item.message,
-        });
-        count++;
-      }
-    }
-
-    const recentCommands = await this.getRecentShellCommands(5);
-    for (const cmd of recentCommands) {
-      const readable = `[Windows · Shell] Executed command: \`${cmd}\``;
-      await this.ingestDesktopEvent({
-        id: `desktop-backfill-cmd-${count}-${Date.now()}`,
-        type: "desktop_telemetry",
-        timestamp: new Date().toISOString(),
-        readable,
-        shellCommand: cmd,
+        },
       });
-      count++;
+    }
+    for (const cmd of await this.getRecentShellCommands(5)) {
+      const key = keyOf("cmd", cmd);
+      if (seen.has(key)) continue;
+      candidates.push({
+        key,
+        event: {
+          id: `desktop-backfill-cmd-${key.slice(0, 12)}`,
+          type: "desktop_telemetry",
+          timestamp: new Date().toISOString(),
+          readable: `[Windows · Shell] Executed command: \`${cmd}\``,
+          shellCommand: cmd,
+        },
+      });
     }
 
+    // Send a bounded, paced batch; whatever is left goes out on the next run.
+    let count = 0;
+    try {
+      for (const { key, event } of candidates.slice(0, this.backfillMaxEvents)) {
+        await this.ingestDesktopEvent(event);
+        seen.add(key);
+        count++;
+        if (this.backfillDelayMs > 0) await new Promise((done) => setTimeout(done, this.backfillDelayMs));
+      }
+    } finally {
+      await this.saveBackfillSeen(seen);
+    }
     return count;
+  }
+
+  private async loadBackfillSeen(): Promise<Set<string>> {
+    try {
+      const parsed = JSON.parse(await readFile(this.backfillStatePath, "utf-8"));
+      return new Set(Array.isArray(parsed?.seen) ? parsed.seen.filter((k: unknown) => typeof k === "string") : []);
+    } catch {
+      return new Set();
+    }
+  }
+
+  private async saveBackfillSeen(seen: Set<string>): Promise<void> {
+    try {
+      await mkdir(dirname(this.backfillStatePath), { recursive: true });
+      await writeFile(this.backfillStatePath, JSON.stringify({ seen: [...seen].slice(-5000) }), "utf-8");
+    } catch (err) {
+      console.warn("[DesktopCollector] Could not save backfill state:", err);
+    }
   }
 }

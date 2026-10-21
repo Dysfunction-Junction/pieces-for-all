@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DesktopCollector, DesktopEvent } from "../src/desktop-collector.js";
@@ -220,4 +221,63 @@ test("DesktopCollector - survives PiecesOS offline gracefully", async () => {
   assert.ok(fileContent.includes("test-event-offline"));
 
   await rm(tempDir, { recursive: true, force: true });
+});
+
+class StubCollector extends DesktopCollector {
+  public ingested: string[] = [];
+  constructor(
+    options: ConstructorParameters<typeof DesktopCollector>[0],
+    private commits: Array<{ project: string; message: string; date: string }>,
+    private commands: string[] = []
+  ) {
+    super(options);
+  }
+  public async getRecentGitActivity() {
+    return this.commits;
+  }
+  public async getRecentShellCommands() {
+    return this.commands;
+  }
+  public async ingestDesktopEvent(event: { id: string }) {
+    this.ingested.push(event.id);
+    return true;
+  }
+}
+
+function backfillFixture(count: number) {
+  const dir = mkdtempSync(join(tmpdir(), "pfa-backfill-"));
+  const now = Date.now();
+  const commits = Array.from({ length: count }, (_, i) => ({
+    project: "proj",
+    message: `commit ${i}`,
+    date: new Date(now - i * 60_000).toISOString(),
+  }));
+  return { statePath: join(dir, "backfill.json"), commits };
+}
+
+test("backfill - events already sent in an earlier run are not sent again", async () => {
+  const { statePath, commits } = backfillFixture(3);
+  const opts = { backfillStatePath: statePath, backfillDelayMs: 0, projectRoots: [], usageLogPath: "" };
+  const first = new StubCollector(opts, commits, ["npm test"]);
+  assert.equal(await first.backfillRecentDesktopContext(), 4);
+  const second = new StubCollector(opts, commits, ["npm test"]);
+  assert.equal(await second.backfillRecentDesktopContext(), 0);
+  assert.deepEqual(second.ingested, []);
+});
+
+test("backfill - caps events per run and sends the remainder next run", async () => {
+  const { statePath, commits } = backfillFixture(5);
+  const opts = { backfillStatePath: statePath, backfillMaxEvents: 2, backfillDelayMs: 0, projectRoots: [], usageLogPath: "" };
+  const counts: number[] = [];
+  for (let run = 0; run < 4; run++) {
+    counts.push(await new StubCollector(opts, commits).backfillRecentDesktopContext());
+  }
+  assert.deepEqual(counts, [2, 2, 1, 0]);
+});
+
+test("backfill - unreadable state file is treated as empty", async () => {
+  const { statePath, commits } = backfillFixture(2);
+  writeFileSync(statePath, "{not json");
+  const c = new StubCollector({ backfillStatePath: statePath, backfillDelayMs: 0, projectRoots: [], usageLogPath: "" }, commits);
+  assert.equal(await c.backfillRecentDesktopContext(), 2);
 });
