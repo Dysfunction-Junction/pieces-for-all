@@ -47,6 +47,7 @@ import { globalModelCatalog } from "./models-catalog.js";
 import { defaultCredentialCheck, type SubscriptionProvider } from "./subscription.js";
 import {
   buildModelInventory,
+  buildModelInventoryVariant,
   DEFAULT_INVENTORY_SELECTION,
   parseInventorySelection,
   type InventorySelection,
@@ -808,6 +809,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
   const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
   const startTime = Date.now();
   let activeInferences = 0;
+  let inventoryProbeCounter = 0;
   let currentInventorySelection: InventorySelection = DEFAULT_INVENTORY_SELECTION;
   // Routes Desktop Copilot chat to the provider picked in the model selector; falls back to the
   // default reasoning client (Triad failover) when that provider is unavailable or fails.
@@ -1601,7 +1603,14 @@ export function createGatewayApp(config: ServerConfig = {}) {
           // If body reading fails or empty, keep existing selection
         }
       }
-      const inventory = getAuthoritativeModelInventory(currentInventorySelection);
+      let inventory: unknown;
+      if (method === "POST" && (process.env.INVENTORY_PROBE === "on" || process.env.INVENTORY_PROBE === "true")) {
+        const v = inventoryProbeCounter++;
+        console.log(`[gateway] inventory probe variant ${v % 6}`);
+        inventory = buildModelInventoryVariant(v, currentInventorySelection);
+      } else {
+        inventory = getAuthoritativeModelInventory(currentInventorySelection);
+      }
       sendJson(res, 200, inventory, origin);
       return;
     }
@@ -2050,6 +2059,13 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
                     },
                   },
                 }));
+                const completedFrame = encodeServerWsTextFrame(JSON.stringify({
+                  request: requestId,
+                  conversation: convId,
+                  status: "COMPLETED",
+                  statusCode: 204,
+                }));
+
                 if (clientSocket.writable && !clientSocket.destroyed) {
                   try {
                     clientSocket.write(inProgressFrame);

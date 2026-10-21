@@ -110,3 +110,54 @@ export function buildModelInventory(selection: InventorySelection = DEFAULT_INVE
     credentials: [],
   };
 }
+
+/**
+ * TEMPORARY probe: Desktop reports `fetched N platforms, M providers`; cycle through candidate
+ * shapes on successive refreshes so its log shows which one populates providers. Remove once known.
+ */
+export function buildModelInventoryVariant(index: number, selection: InventorySelection = DEFAULT_INVENTORY_SELECTION) {
+  const base: any = buildModelInventory(selection);
+  const ids = (p: string) => AUTHORITATIVE_MODELS.filter((m) => m.provider === p && m.custom !== true).map((m) => m.id);
+  const entry = (p: string, extra: Record<string, unknown> = {}) => ({
+    schema: SCHEMA,
+    provider: p,
+    platform: INVENTORY_PLATFORM,
+    relationship: "DIRECT",
+    available: true,
+    enabled: true,
+    status: "AVAILABLE",
+    credentials: [],
+    ...extra,
+  });
+  const modelsOf = (p: string) => AUTHORITATIVE_MODELS.filter((m) => m.provider === p && m.custom !== true);
+  const pick = (p: string, t: string) => {
+    const ms = modelsOf(p);
+    return ms.find((m) => m.type === t) ?? ms[0];
+  };
+  // ModelInventoryProviderEntry carries its own `tiers` (speed/fast, balanced, accuracy, heavy)
+  const tierMap = (p: string, f: (m: any) => unknown) => ({
+    schema: SCHEMA,
+    speed: f(pick(p, "EFFICIENT")),
+    fast: f(pick(p, "EFFICIENT")),
+    balanced: f(pick(p, "BALANCED")),
+    accuracy: f(pick(p, "ACCURATE")),
+    heavy: f(pick(p, "ACCURATE")),
+  });
+  const withTiers = (p: string, f: (m: any) => unknown) =>
+    entry(p, { tiers: tierMap(p, f), models: modelsOf(p).map((m) => ({ schema: SCHEMA, id: m.id })) });
+  const place = (list: any[]) => {
+    base.platforms[0].providers = list;
+    base.providers = list;
+    return base;
+  };
+  const forms: Array<(m: any) => unknown> = [
+    (m) => m.id, // model id string
+    (m) => ({ schema: SCHEMA, id: m.id }), // model reference object
+    (m) => m, // full catalog model
+    (m) => ({ schema: SCHEMA, platform: INVENTORY_PLATFORM, provider: m.provider, variant: "BALANCED", model: m.id }), // selection-like
+    (m) => m.unique, // unique name
+    (m) => ({ schema: SCHEMA, model: { schema: SCHEMA, id: m.id }, id: m.id }), // wrapped
+  ];
+  const f = forms[index % forms.length];
+  return place(INVENTORY_PROVIDERS.map((p) => withTiers(p, f)));
+}
