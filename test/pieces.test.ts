@@ -436,3 +436,43 @@ test("PiecesClient - cancellation abort signal stops subsequent detail hydration
 });
 
 
+
+test("PiecesClient.createWorkstreamSummary - posts the seed and returns the new id", async () => {
+  const seen: { url?: string; method?: string; body?: string } = {};
+  const mockFetch: typeof fetch = async (url, init) => {
+    seen.url = String(url);
+    seen.method = init?.method;
+    seen.body = String(init?.body);
+    return new Response(JSON.stringify({ id: "sum-9", name: "x" }), { status: 200 });
+  };
+  const client = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: mockFetch });
+  const result = await client.createWorkstreamSummary({ name: "x" });
+  assert.deepEqual(result, { ok: true, id: "sum-9" });
+  assert.match(seen.url ?? "", /\/workstream_summaries\/create$/);
+  assert.equal(seen.method, "POST");
+  assert.equal(JSON.parse(seen.body ?? "{}").name, "x");
+});
+
+test("PiecesClient.createWorkstreamSummary - reports HTTP errors and missing ids", async () => {
+  const bad = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: (async () => new Response("no", { status: 500 })) as typeof fetch });
+  const r1 = await bad.createWorkstreamSummary({ name: "x" });
+  assert.equal(r1.ok, false);
+  const noId = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: (async () => new Response("{}", { status: 200 })) as typeof fetch });
+  const r2 = await noId.createWorkstreamSummary({ name: "x" });
+  assert.equal(r2.ok, false);
+});
+
+test("PiecesClient.findSummaryModel - prefers an ACCURACY model and returns null when none exist", async () => {
+  const models = {
+    iterable: [
+      { id: "a", type: "BALANCED", usage: "CODE_CONVERSATION" },
+      { id: "b", type: "ACCURACY", usage: "CODE_CONVERSATION" },
+    ],
+  };
+  const ok = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: (async () => new Response(JSON.stringify(models), { status: 200 })) as typeof fetch });
+  assert.equal(((await ok.findSummaryModel()) as any).id, "b");
+  const empty = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: (async () => new Response(JSON.stringify({ iterable: [] }), { status: 200 })) as typeof fetch });
+  assert.equal(await empty.findSummaryModel(), null);
+  const down = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: (async () => { throw new Error("refused"); }) as typeof fetch });
+  assert.equal(await down.findSummaryModel(), null);
+});

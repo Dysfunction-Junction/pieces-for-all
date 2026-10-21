@@ -24,6 +24,8 @@ async function main() {
   await import("./opt-in.test.js");
   await import("./doctor.test.js");
   await import("./setup.test.js");
+  await import("./pipelines.test.js");
+  await import("./pipeline-stream.test.js");
 }
 
 main().catch((err) => {

@@ -855,6 +855,52 @@ export class PiecesClient {
   }
 
   /**
+   * Save a finished summary (for example a Standup) as a workstream summary, so Desktop lists it.
+   * POST /workstream_summaries/create takes a SeededWorkstreamSummary.
+   */
+  async createWorkstreamSummary(
+    seed: Record<string, unknown>,
+    options: { signal?: AbortSignal } = {}
+  ): Promise<{ ok: true; id: string } | { ok: false; error: string }> {
+    try {
+      const res = await this.request(
+        "/workstream_summaries/create",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(seed),
+          signal: options.signal,
+        },
+        60000
+      );
+      if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+      const body = (await res.json()) as { id?: unknown };
+      if (typeof body.id !== "string" || body.id.length === 0) {
+        return { ok: false, error: "PiecesOS did not return a summary id" };
+      }
+      return { ok: true, id: body.id };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /**
+   * A model entry to attach to locally generated summaries (the summary schema requires one).
+   * Prefers an ACCURACY chat model; returns null if PiecesOS lists none.
+   */
+  async findSummaryModel(options: { signal?: AbortSignal } = {}): Promise<Record<string, unknown> | null> {
+    try {
+      const res = await this.request("/models", { signal: options.signal }, 15000);
+      if (!res.ok) return null;
+      const models = readIterable(await res.json()) as unknown as Array<Record<string, unknown>>;
+      if (models.length === 0) return null;
+      return models.find((m) => m.type === "ACCURACY" && m.usage === "CODE_CONVERSATION") ?? models[0];
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Save a text memory through the local asset route.
    * POST /assets/create uses an application already registered in PiecesOS.
    */

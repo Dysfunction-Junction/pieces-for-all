@@ -114,6 +114,7 @@ Every setting is an environment variable, usually kept in `.env`. The full list 
 | `PIECES_USER_NAME`, `PIECES_USER_EMAIL` | `Pieces User`, empty | Shown in Pieces Desktop |
 | `LOCAL_LTM_FILE` | `data/memories.jsonl` | Local memory file |
 | `EXOCORTEX_EMBEDDINGS` | `1` | Set `0` if you do not run Ollama |
+| `PIECES_LOCAL_PIPELINES` | `true` | The gateway runs Pieces Desktop's one-click summaries (Standup, recaps) itself with your reasoning provider. PiecesOS can't since the Pieces cloud shut down (it answers error 595). `false` passes them through |
 | `PIECES_DEEP_SEARCH` | `false` | Search every asset and summary; slow, can stall PiecesOS on a large library |
 
 **Opt-in Windows features** (off unless set to `true`):

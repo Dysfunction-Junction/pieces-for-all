@@ -17,7 +17,7 @@
 import { createServer, IncomingMessage, ServerResponse, Server, request as httpRequest } from "node:http";
 import { connect as netConnect, Socket } from "node:net";
 import type { Duplex } from "node:stream";
-import { timingSafeEqual, createHash } from "node:crypto";
+import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { OpenRouterClient, OpenRouterError, sanitizeDiagnostics } from "./openrouter.js";
@@ -43,6 +43,14 @@ import { localLTM } from "./local-ltm.js";
 import { ArchiveClient } from "./archive-client.js";
 import { DesktopCollector } from "./desktop-collector.js";
 import { PortGuardian } from "./port-guardian.js";
+import {
+  parsePipelineRequest,
+  runPipeline,
+  initializedFrame,
+  completedFrame,
+  failedFrame,
+  type PipelineDeps,
+} from "./pipelines.js";
 import { globalModelCatalog } from "./models-catalog.js";
 import { defaultCredentialCheck, type SubscriptionProvider } from "./subscription.js";
 import { getIdentity } from "./identity.js";
@@ -144,6 +152,8 @@ export function sendJson(
   });
   res.end(json);
 }
+
+const CRLF = String.fromCharCode(13, 10);
 
 function isOriginAllowed(origin: string | undefined): boolean {
   if (!origin) return true; // Direct CLI/curl or non-browser requests have no Origin
@@ -1904,6 +1914,15 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
   const host = config.host ?? DEFAULT_HOST;
   const { handleRequest, pieces, reasoning, desktopCollector, portGuardian, getArchive, chatForSelection } = createGatewayApp(config);
 
+  // One-click summaries (Standup, recaps). PiecesOS can no longer run these itself since the Pieces cloud
+  // shut down (it answers 595), so the gateway runs them with the configured reasoning provider.
+  const pipelineDeps: PipelineDeps = {
+    fetchEvents: (limit) => pieces.fetchRecentEvents(limit),
+    findModel: () => pieces.findSummaryModel(),
+    createSummary: (seed) => pieces.createWorkstreamSummary(seed),
+    chat: (userPrompt, systemPrompt) => chatForSelection(userPrompt, systemPrompt),
+  };
+
   const server = createServer((req, res) => {
     handleRequest(req, res).catch((err) => {
       console.error("[gateway] Top-level request handler rejection:", err);
@@ -2047,6 +2066,64 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
                 }
               }
             }
+          }
+        });
+        clientSocket.on("error", () => {});
+        return;
+      }
+    }
+
+    // Local one-click summaries over /pipeline/stream (set PIECES_LOCAL_PIPELINES=false to pass through to PiecesOS)
+    if (targetPath.startsWith("/pipeline/stream") && process.env.PIECES_LOCAL_PIPELINES !== "false") {
+      // Browsers can open WebSockets to loopback from any web page, and a rebinding host would look local.
+      const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+      if (!isOriginAllowed(origin) || !isHostAllowed(req.headers.host)) {
+        clientSocket.write(["HTTP/1.1 403 Forbidden", "Connection: close", "", ""].join(CRLF));
+        clientSocket.destroy();
+        return;
+      }
+      const key = req.headers["sec-websocket-key"];
+      if (key && typeof key === "string") {
+        const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+        clientSocket.write(
+          ["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Accept: ${accept}`, "\r\n"].join("\r\n")
+        );
+        const send = (json: string) => {
+          if (clientSocket.writable && !clientSocket.destroyed) {
+            try {
+              clientSocket.write(encodeServerWsTextFrame(json));
+            } catch {}
+          }
+        };
+        let pending: Buffer = Buffer.alloc(0);
+        clientSocket.on("data", (chunk: Buffer) => {
+          pending = Buffer.concat([pending, chunk]);
+          for (let frame = parseClientWsFrame(pending); frame; frame = parseClientWsFrame(pending)) {
+            pending = Buffer.from(frame.remaining);
+            if (frame.opcode === 8) {
+              try { clientSocket.end(); } catch {}
+              return;
+            }
+            if (frame.opcode === 9) {
+              clientSocket.write(Buffer.from([0x8a, 0x00]));
+              continue;
+            }
+            if (frame.opcode !== 1) continue;
+            const request = parsePipelineRequest(frame.payload.toString("utf8"));
+            if (!request) continue;
+            const requestId = randomUUID();
+            console.log(`[gateway] local pipeline ${request.pipeline} started (${requestId})`);
+            send(initializedFrame(requestId));
+            runPipeline(pipelineDeps, request)
+              .then((result) => {
+                console.log(`[gateway] local pipeline ${request.pipeline} saved summary ${result.id}`);
+                send(completedFrame(requestId, result.id));
+              })
+              .catch((err) => {
+                const message = err instanceof Error ? err.message : String(err);
+                console.warn(`[gateway] local pipeline ${request.pipeline} failed: ${message}`);
+                send(failedFrame(requestId, message));
+              });
           }
         });
         clientSocket.on("error", () => {});
