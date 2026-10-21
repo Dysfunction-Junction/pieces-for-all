@@ -504,3 +504,23 @@ test("PiecesClient.fetchEventsForSummary - throws instead of returning an empty 
   const refused = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: (async () => { throw new Error("refused"); }) as typeof fetch });
   await assert.rejects(() => refused.fetchEventsForSummary(50), /refused/);
 });
+
+test("PiecesClient.associateSummaryWithPipeline - posts to the summary's pipelines/associate route", async () => {
+  const seen: { url?: string; method?: string } = {};
+  const client = new PiecesClient({
+    baseUrl: "http://127.0.0.1:39300",
+    fetchFn: (async (url, init) => { seen.url = String(url); seen.method = init?.method; return new Response(null, { status: 204 }); }) as typeof fetch,
+  });
+  await client.associateSummaryWithPipeline("sum-1", "pipe-1");
+  assert.match(seen.url ?? "", /\/workstream_summary\/sum-1\/pipelines\/associate\/pipe-1$/);
+  assert.equal(seen.method, "POST");
+  const bad = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: (async () => new Response("no", { status: 404 })) as typeof fetch });
+  await assert.rejects(() => bad.associateSummaryWithPipeline("a", "b"), /404/);
+});
+
+test("PiecesClient.getWorkstreamSummary - returns the summary or null", async () => {
+  const ok = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: (async (url) => { assert.match(String(url), /\/workstream_summary\/sum-1\?transferables=false$/); return new Response(JSON.stringify({ id: "sum-1" }), { status: 200 }); }) as typeof fetch });
+  assert.deepEqual(await ok.getWorkstreamSummary("sum-1"), { id: "sum-1" });
+  const missing = new PiecesClient({ baseUrl: "http://127.0.0.1:39300", fetchFn: (async () => new Response("x", { status: 404 })) as typeof fetch });
+  assert.equal(await missing.getWorkstreamSummary("sum-1"), null);
+});

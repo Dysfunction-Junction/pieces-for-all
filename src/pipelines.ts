@@ -41,6 +41,10 @@ export interface PipelineDeps {
   findModel: () => Promise<Record<string, unknown> | null>;
   createSummary: (seed: Record<string, unknown>) => Promise<{ ok: true; id: string } | { ok: false; error: string }>;
   chat: (userPrompt: string, systemPrompt: string) => Promise<{ content: string }>;
+  /** Links the saved summary to the pipeline Desktop started, so it appears in that pipeline's list. */
+  associate?: (summaryId: string, pipelineId: string) => Promise<void>;
+  /** Reloads the saved summary so the completion frame can carry the full object. */
+  fetchSummary?: (summaryId: string) => Promise<unknown | null>;
   now?: () => Date;
 }
 
@@ -207,8 +211,10 @@ export function initializedFrame(requestId: string): string {
   return JSON.stringify({ request: requestId, status: "INITIALIZED" });
 }
 
-export function completedFrame(requestId: string, summaryId: string): string {
-  return JSON.stringify({ request: requestId, status: "COMPLETED", statusCode: 204, summary: { id: summaryId } });
+export function completedFrame(requestId: string, summaryId: string, reference?: unknown): string {
+  const summary: Record<string, unknown> = { schema: SCHEMA, id: summaryId };
+  if (reference !== undefined && reference !== null) summary.reference = reference;
+  return JSON.stringify({ request: requestId, status: "COMPLETED", statusCode: 204, summary });
 }
 
 export function failedFrame(requestId: string, message: string): string {
@@ -221,7 +227,7 @@ function defaultName(spec: PipelineSpec, now: Date): string {
 }
 
 /** Runs one pipeline request end to end and returns the id of the saved summary. Throws on failure. */
-export async function runPipeline(deps: PipelineDeps, request: PipelineRequest): Promise<{ id: string }> {
+export async function runPipeline(deps: PipelineDeps, request: PipelineRequest): Promise<{ id: string; summary?: unknown }> {
   const now = (deps.now ?? (() => new Date()))();
   const spec = getPipelineSpec(request.pipeline);
 
@@ -249,7 +255,24 @@ export async function runPipeline(deps: PipelineDeps, request: PipelineRequest):
 
   const saved = await deps.createSummary(seed);
   if (!saved.ok) throw new Error(`Could not save the summary to PiecesOS: ${saved.error}`);
-  return { id: saved.id };
+
+  // Best effort from here: the summary exists, so a failed link or reload must not fail the run.
+  if (deps.associate && request.pipelineIdentifier) {
+    try {
+      await deps.associate(saved.id, request.pipelineIdentifier);
+    } catch (err) {
+      console.warn(`[pipelines] Could not link summary ${saved.id} to pipeline ${request.pipelineIdentifier}:`, err instanceof Error ? err.message : err);
+    }
+  }
+  let savedSummary: unknown;
+  if (deps.fetchSummary) {
+    try {
+      savedSummary = (await deps.fetchSummary(saved.id)) ?? undefined;
+    } catch {
+      savedSummary = undefined;
+    }
+  }
+  return { id: saved.id, summary: savedSummary };
 }
 
 /**

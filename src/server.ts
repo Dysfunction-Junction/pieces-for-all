@@ -1923,6 +1923,8 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
     findModel: () => pieces.findSummaryModel(),
     createSummary: (seed) => pieces.createWorkstreamSummary(seed),
     chat: (userPrompt, systemPrompt) => chatForSelection(userPrompt, systemPrompt),
+    associate: (summaryId, pipelineId) => pieces.associateSummaryWithPipeline(summaryId, pipelineId),
+    fetchSummary: (summaryId) => pieces.getWorkstreamSummary(summaryId),
   };
 
   const server = createServer((req, res) => {
@@ -2121,7 +2123,7 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
             runPipeline(pipelineDeps, request)
               .then((result) => {
                 console.log(`[gateway] local pipeline ${request.pipeline} saved summary ${result.id}`);
-                send(completedFrame(requestId, result.id));
+                send(completedFrame(requestId, result.id, result.summary));
               })
               .catch((err) => {
                 const message = err instanceof Error ? err.message : String(err);

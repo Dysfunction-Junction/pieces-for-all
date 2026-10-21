@@ -925,6 +925,30 @@ export class PiecesClient {
     }
   }
 
+  /** Links a saved summary to a pipeline (the same link PiecesOS made for its own runs). */
+  async associateSummaryWithPipeline(summaryId: string, pipelineId: string, options: { signal?: AbortSignal } = {}): Promise<void> {
+    const res = await this.request(
+      `/workstream_summary/${encodeURIComponent(summaryId)}/pipelines/associate/${encodeURIComponent(pipelineId)}`,
+      { method: "POST", signal: options.signal },
+      30000
+    );
+    if (!res.ok) throw new Error(`PiecesOS pipeline link failed: HTTP ${res.status}`);
+  }
+
+  /** Reads one workstream summary, or null if it cannot be read. */
+  async getWorkstreamSummary(summaryId: string, options: { signal?: AbortSignal } = {}): Promise<unknown | null> {
+    try {
+      const res = await this.request(
+        `/workstream_summary/${encodeURIComponent(summaryId)}?transferables=false`,
+        { signal: options.signal },
+        30000
+      );
+      return res.ok ? await res.json() : null;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * A model entry to attach to locally generated summaries (the summary schema requires one).
    * Prefers an ACCURACY chat model; returns null if PiecesOS lists none.

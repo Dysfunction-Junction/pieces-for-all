@@ -11,8 +11,9 @@ const STANDUP = {
   options: { ranges: [], name: "Standup Update (Oct 21)", parentHierarchicalType: "SPECIFIC_HIERARCHICAL_SUMMARY" },
 };
 
-async function fakePieces(): Promise<{ server: Server; port: number; created: any[] }> {
+async function fakePieces(): Promise<{ server: Server; port: number; created: any[]; linked: string[] }> {
   const created: any[] = [];
+  const linked: string[] = [];
   const server = createServer((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
@@ -33,6 +34,12 @@ async function fakePieces(): Promise<{ server: Server; port: number; created: an
         });
       }
       if (url.startsWith("/models")) return json({ iterable: [{ id: "m1", type: "ACCURACY", usage: "CODE_CONVERSATION", name: "M" }] });
+      if (url.includes("/pipelines/associate/")) {
+        linked.push(url);
+        res.writeHead(204);
+        return res.end();
+      }
+      if (url.startsWith("/workstream_summary/sum-42")) return json({ id: "sum-42", name: "Standup Update (Oct 21)" });
       if (url.startsWith("/workstream_summaries/create")) {
         created.push(JSON.parse(body));
         return json({ id: "sum-42" });
@@ -41,7 +48,7 @@ async function fakePieces(): Promise<{ server: Server; port: number; created: an
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  return { server, port: (server.address() as any).port, created };
+  return { server, port: (server.address() as any).port, created, linked };
 }
 
 function maskedTextFrame(text: string): Buffer {
@@ -109,14 +116,14 @@ async function wsSession(port: number, headers: Record<string, string>, send?: u
   });
 }
 
-async function withGateway(chat: (u: string, s: string) => Promise<{ content: string }>, fn: (ctx: { port: number; created: any[] }) => Promise<void>) {
+async function withGateway(chat: (u: string, s: string) => Promise<{ content: string }>, fn: (ctx: { port: number; created: any[]; linked: string[] }) => Promise<void>) {
   const pieces = await fakePieces();
   const prev = process.env.PIECES_BASE_URL;
   process.env.PIECES_BASE_URL = `http://127.0.0.1:${pieces.port}`;
   const reasoningClient = { chat, getStatus: () => ({ provider: "test", billing: "none", ready: true }) } as any;
   const { server, port } = await startGatewayServer({ port: 0, reasoningClient, portGuardian: null, desktopCollector: { start() {}, stop() {}, getStatus: () => ({}) } as any });
   try {
-    await fn({ port, created: pieces.created });
+    await fn({ port, created: pieces.created, linked: pieces.linked });
   } finally {
     server.close();
     pieces.server.close();
@@ -126,7 +133,7 @@ async function withGateway(chat: (u: string, s: string) => Promise<{ content: st
 }
 
 test("/pipeline/stream - a STANDUP request is answered locally and saved to PiecesOS", async () => {
-  await withGateway(async () => ({ content: "## TL;DR\nWorked on auth.\n\n## Today\n- auth" }), async ({ port, created }) => {
+  await withGateway(async () => ({ content: "## TL;DR\nWorked on auth.\n\n## Today\n- auth" }), async ({ port, created, linked }) => {
     const { status, frames } = await wsSession(port, {}, STANDUP, 2);
     assert.match(status, /101/);
     assert.equal(frames[0].status, "INITIALIZED");
@@ -136,6 +143,10 @@ test("/pipeline/stream - a STANDUP request is answered locally and saved to Piec
     assert.equal(created[0].name, "Standup Update (Oct 21)");
     assert.equal(created[0].annotations[0].type, "SUMMARY");
     assert.deepEqual(created[0].events.iterable.map((e: any) => e.id), ["e1"]);
+    assert.equal(linked.length, 1);
+    assert.ok(linked[0].endsWith("/workstream_summary/sum-42/pipelines/associate/fae330bc-6b1f-4b64-bafb-44d286e67d2f"));
+    assert.equal(frames[1].summary.id, "sum-42");
+    assert.equal(frames[1].summary.reference.name, "Standup Update (Oct 21)");
   });
 });
 

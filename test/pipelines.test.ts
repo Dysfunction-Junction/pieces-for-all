@@ -117,10 +117,13 @@ test("buildSeededSummary - matches the shape PiecesOS stores for a standup", () 
 
 test("frames - INITIALIZED, COMPLETED and FAILED carry the request id", () => {
   assert.deepEqual(JSON.parse(initializedFrame("r1")), { request: "r1", status: "INITIALIZED" });
-  const done = JSON.parse(completedFrame("r1", "sum-1"));
+  const done = JSON.parse(completedFrame("r1", "sum-1", { id: "sum-1", name: "Standup" }));
   assert.equal(done.request, "r1");
   assert.equal(done.status, "COMPLETED");
   assert.equal(done.statusCode, 204);
+  assert.equal(done.summary.id, "sum-1");
+  assert.deepEqual(done.summary.reference, { id: "sum-1", name: "Standup" });
+  assert.equal(JSON.parse(completedFrame("r1", "sum-1")).summary.reference, undefined);
   const failed = JSON.parse(failedFrame("r1", "boom"));
   assert.equal(failed.status, "FAILED");
   assert.equal(failed.statusCode, 500);
@@ -222,4 +225,32 @@ test("selectSummaryEvents - caps per kind so commits cannot crowd out everything
 test("selectSummaryEvents - events without a usable timestamp are kept as undated, not dropped", () => {
   const out = selectSummaryEvents([ev("u", "[Windows · Browser] Viewing docs", "")], { now: NOW, sinceHours: 48, limit: 60 });
   assert.equal(out.length, 1);
+});
+
+test("runPipeline - links the saved summary to the pipeline Desktop asked for and returns the saved summary", async () => {
+  const linked: Array<[string, string]> = [];
+  const { d } = deps({
+    associate: async (summaryId, pipelineId) => { linked.push([summaryId, pipelineId]); },
+    fetchSummary: async (id) => ({ id, name: "Standup Update (Oct 21)" }),
+  });
+  const result = await runPipeline(d, parsePipelineRequest(STANDUP_MSG)!);
+  assert.deepEqual(linked, [["sum-1", "fae330bc-6b1f-4b64-bafb-44d286e67d2f"]]);
+  assert.deepEqual(result.summary, { id: "sum-1", name: "Standup Update (Oct 21)" });
+});
+
+test("runPipeline - a failed link or reload does not fail the run", async () => {
+  const { d } = deps({
+    associate: async () => { throw new Error("link failed"); },
+    fetchSummary: async () => { throw new Error("reload failed"); },
+  });
+  const result = await runPipeline(d, parsePipelineRequest(STANDUP_MSG)!);
+  assert.equal(result.id, "sum-1");
+  assert.equal(result.summary, undefined);
+});
+
+test("runPipeline - no pipeline id means no link attempt", async () => {
+  let called = false;
+  const { d } = deps({ associate: async () => { called = true; } });
+  await runPipeline(d, { pipeline: "STANDUP" });
+  assert.equal(called, false);
 });
