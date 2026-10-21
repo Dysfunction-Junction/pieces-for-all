@@ -129,6 +129,8 @@ Every setting is an environment variable, usually kept in `.env`. The full list 
 ```bash
 curl http://127.0.0.1:39400/health
 ```
+If you set `GATEWAY_TOKEN`, add `-H "Authorization: Bearer <token>"` to this and every other request below.
+
 Example response:
 ```json
 {
