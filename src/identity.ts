@@ -7,7 +7,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -44,11 +44,27 @@ export function loadIdentity(options: { dataDir?: string; env?: NodeJS.ProcessEn
   let ids = readIds(file);
   if (!ids) {
     ids = { userId: randomUUID(), subscriptionId: randomUUID() };
+    // Write a complete temp file, then publish it with a hard link: the link is atomic and fails
+    // if another process got there first, in which case that process's identity wins.
+    const temp = join(dataDir, `identity.${process.pid}.${randomUUID()}.tmp`);
     try {
       mkdirSync(dataDir, { recursive: true });
-      writeFileSync(file, JSON.stringify(ids, null, 2));
-    } catch {
-      // Read-only install dir: keep the IDs in memory for this run.
+      writeFileSync(temp, JSON.stringify(ids, null, 2));
+      try {
+        linkSync(temp, file);
+      } catch (err) {
+        const winner = readIds(file);
+        if (!winner) throw err;
+        ids = winner;
+      }
+    } catch (err) {
+      console.warn(`[pieces-for-all] Could not save identity to ${file}; using a temporary one for this run:`, err instanceof Error ? err.message : err);
+    } finally {
+      try {
+        unlinkSync(temp);
+      } catch {
+        // Temp file was never created or is already gone.
+      }
     }
   }
 

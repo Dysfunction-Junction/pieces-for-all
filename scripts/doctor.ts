@@ -69,12 +69,20 @@ async function piecesCheck(env: NodeJS.ProcessEnv, fetchFn: typeof fetch): Promi
 }
 
 function providerCheck(env: NodeJS.ProcessEnv, credentialCheck: (p: SubscriptionProvider) => boolean): DoctorCheck {
-  const choice = (env.REASONING_PROVIDER ?? "openrouter").trim().toLowerCase();
+  const choice = (env.REASONING_PROVIDER?.trim() || "openrouter").toLowerCase();
   const hasKey = Boolean(env.OPENROUTER_API_KEY?.trim());
   const signedIn = CLI_PROVIDERS.filter((p) => credentialCheck(p));
   const name = "Reasoning provider";
   const fix = "Run `npm run setup` to sign in or add an OpenRouter key.";
 
+  if (choice !== "openrouter" && choice !== "auto" && !(CLI_PROVIDERS as string[]).includes(choice)) {
+    return {
+      name,
+      ok: false,
+      detail: `Unknown REASONING_PROVIDER "${choice}"`,
+      fix: "Use one of: openrouter, claude, codex, antigravity, auto.",
+    };
+  }
   if ((CLI_PROVIDERS as string[]).includes(choice)) {
     const ok = credentialCheck(choice as SubscriptionProvider);
     return { name, ok, detail: ok ? `${choice} CLI signed in` : `${choice} CLI is not signed in`, fix: ok ? undefined : fix };
@@ -124,9 +132,11 @@ export async function runDoctor(deps: DoctorDeps = {}): Promise<DoctorCheck[]> {
   const envFileExists = deps.envFileExists ?? existsSync(resolve(process.cwd(), ".env"));
   const portFree = deps.portFree ?? defaultPortFree;
   const credentialCheck = deps.credentialCheck ?? defaultCredentialCheck;
-  const port = Number.parseInt(env.PORT ?? "", 10) || 39400;
+  const rawPort = env.PORT?.trim();
+  const portValid = !rawPort || (/^[0-9]+$/.test(rawPort) && Number(rawPort) >= 1 && Number(rawPort) <= 65535);
+  const port = rawPort && portValid ? Number(rawPort) : 39400;
 
-  const gatewayPortFree = await portFree(port);
+  const gatewayPortFree = portValid && (await portFree(port));
   return [
     nodeCheck(),
     {
@@ -141,8 +151,12 @@ export async function runDoctor(deps: DoctorDeps = {}): Promise<DoctorCheck[]> {
     {
       name: "Gateway port",
       ok: gatewayPortFree,
-      detail: gatewayPortFree ? `:${port} is free` : `:${port} is in use`,
-      fix: gatewayPortFree ? undefined : "Stop the other process, or set PORT in .env. (Already running the gateway? That is fine.)",
+      detail: !portValid ? `PORT "${rawPort}" is not a valid port` : gatewayPortFree ? `:${port} is free` : `:${port} is in use`,
+      fix: gatewayPortFree
+        ? undefined
+        : !portValid
+          ? "Set PORT in .env to a whole number from 1 to 65535."
+          : "Stop the other process, or set PORT in .env. (Already running the gateway? That is fine.)",
     },
   ];
 }

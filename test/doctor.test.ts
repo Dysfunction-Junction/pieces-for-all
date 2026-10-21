@@ -76,3 +76,13 @@ test("runDoctor - Ollama down fails unless embeddings are turned off", async () 
   const off = await runDoctor({ ...base, env: { OPENROUTER_API_KEY: "k", EXOCORTEX_EMBEDDINGS: "0" }, fetchFn: fetchOn([39300]) });
   assert.equal(find(off, "Ollama embeddings").ok, true);
 });
+
+test("runDoctor - unknown provider name fails", async () => {
+  const checks = await runDoctor({ ...base, env: { OPENROUTER_API_KEY: "k", REASONING_PROVIDER: "gpt-banana" }, fetchFn: fetchOn([39300, 11434]) });
+  assert.equal(find(checks, "Reasoning provider").ok, false);
+});
+
+test("runDoctor - invalid PORT is reported, not thrown", async () => {
+  const checks = await runDoctor({ ...base, env: { OPENROUTER_API_KEY: "k", PORT: "99999" }, fetchFn: fetchOn([39300, 11434]) });
+  assert.equal(find(checks, "Gateway port").ok, false);
+});

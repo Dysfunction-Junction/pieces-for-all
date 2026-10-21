@@ -8,7 +8,7 @@
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
@@ -31,8 +31,17 @@ export interface AskOptions {
   defaultValue?: string;
 }
 
+/** Thrown when input ends (EOF / Ctrl-D) before setup finished; nothing is written. */
+export class SetupCancelled extends Error {
+  constructor() {
+    super("Setup cancelled: input ended before all questions were answered. No changes were written.");
+    this.name = "SetupCancelled";
+  }
+}
+
 export interface SetupDeps {
-  ask: (id: string, question: string, options?: AskOptions) => Promise<string>;
+  /** Resolves the user's answer, or null when input has ended. */
+  ask: (id: string, question: string, options?: AskOptions) => Promise<string | null>;
   envPath: string;
   examplePath: string;
   spawnLogin: (command: string) => Promise<number>;
@@ -116,8 +125,15 @@ export function upsertEnv(content: string, updates: Record<string, string>): str
 
 function readEnvValue(content: string, key: string): string | undefined {
   const m = new RegExp(`^\\s*${key}\\s*=(.*)$`, "m").exec(content);
-  const v = m?.[1].replace(/\r$/, "").trim();
+  let v = m?.[1].replace(/\r$/, "").trim() ?? "";
+  if (v.length >= 2 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")))) {
+    v = v.slice(1, -1).trim();
+  }
   return v ? v : undefined;
+}
+
+function isValidPort(value: string): boolean {
+  return /^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= 65535;
 }
 
 export type OllamaStatus = { state: "down" } | { state: "up"; models: string[] };
@@ -144,7 +160,12 @@ const yes = (answer: string, defaultYes: boolean) => {
 };
 
 export async function runSetup(deps: SetupDeps): Promise<void> {
-  const { ask, log } = deps;
+  const { log } = deps;
+  const ask = async (id: string, question: string, options?: AskOptions): Promise<string> => {
+    const answer = await deps.ask(id, question, options);
+    if (answer === null) throw new SetupCancelled();
+    return answer;
+  };
   let content = existsSync(deps.envPath)
     ? readFileSync(deps.envPath, "utf-8")
     : existsSync(deps.examplePath)
@@ -168,7 +189,8 @@ export async function runSetup(deps: SetupDeps): Promise<void> {
   }
 
   const anySignedIn = providerGuides({ credentialCheck: deps.credentialCheck }).some((g) => g.signedIn === true);
-  const defaultProvider = anySignedIn ? "auto" : "openrouter";
+  const configuredProvider = (existing("REASONING_PROVIDER") ?? "").toLowerCase();
+  const defaultProvider = PROVIDER_CHOICES.includes(configuredProvider) ? configuredProvider : anySignedIn ? "auto" : "openrouter";
   const providerAnswer = (
     await ask("provider", `Which provider should answer? (${PROVIDER_CHOICES.join("/")}) [${defaultProvider}]`, { defaultValue: defaultProvider })
   )
@@ -195,7 +217,16 @@ export async function runSetup(deps: SetupDeps): Promise<void> {
     }
   }
   if (!foundPieces) {
-    log("PiecesOS did not answer. Start it and run `npm run doctor`, or set PIECES_BASE_URL in .env.");
+    log("PiecesOS did not answer on the usual ports. Start it, or enter where it listens.");
+    const answer = (await ask("piecesUrl", `PiecesOS URL (Enter to keep ${configuredPieces ?? DEFAULT_PIECES_URL}):`)).trim();
+    if (answer) {
+      try {
+        new URL(answer);
+        updates.PIECES_BASE_URL = answer;
+      } catch {
+        log(`Ignoring "${answer}": not a valid URL.`);
+      }
+    }
   } else if (!configuredPieces && foundPieces !== DEFAULT_PIECES_URL) {
     const answer = (await ask("piecesUrl", `PiecesOS answered at ${foundPieces}. Use it? [${foundPieces}]`, { defaultValue: foundPieces })).trim();
     updates.PIECES_BASE_URL = answer || foundPieces;
@@ -206,7 +237,7 @@ export async function runSetup(deps: SetupDeps): Promise<void> {
     if (yes(answer, true)) {
       const token = deps.randomToken();
       updates.GATEWAY_TOKEN = token;
-      log(`Gateway token (saved to .env): ${token}`);
+      log("A gateway token was saved to .env. Clients send it as 'Authorization: Bearer <token>'.");
     }
   }
 
@@ -228,6 +259,9 @@ export async function runSetup(deps: SetupDeps): Promise<void> {
 
   if (deps.platform === "win32") {
     const watcher = await ask("watcher", "Capture your active window, shell history and git repos into local memory? [y/N]");
+    if (!yes(watcher, false) && existing("ENABLE_DESKTOP_WATCHER") === "true") {
+      updates.ENABLE_DESKTOP_WATCHER = "false";
+    }
     if (yes(watcher, false)) {
       updates.ENABLE_DESKTOP_WATCHER = "true";
       const roots = (await ask("roots", "Project folders to scan (separate with ';', Enter for ~/projects and ~/Desktop/projects):")).trim();
@@ -238,16 +272,26 @@ export async function runSetup(deps: SetupDeps): Promise<void> {
       "Let the gateway rewrite the Pieces Desktop port file so Desktop talks to it? This edits another app's config. [y/N]"
     );
     if (yes(guardian, false)) updates.PIECES_PORT_GUARDIAN = "true";
+    else if (existing("PIECES_PORT_GUARDIAN") === "true") updates.PIECES_PORT_GUARDIAN = "false";
   }
 
-  const port = Number.parseInt(existing("PORT") ?? "", 10) || DEFAULT_GATEWAY_PORT;
+  const configuredPort = existing("PORT");
+  const port = configuredPort && isValidPort(configuredPort) ? Number(configuredPort) : DEFAULT_GATEWAY_PORT;
   if (!(await deps.portFree(port))) {
     const answer = (await ask("port", `Port ${port} is in use. Gateway port to use instead:`)).trim();
-    if (/^\d+$/.test(answer)) updates.PORT = answer;
+    if (isValidPort(answer)) updates.PORT = answer;
+    else if (answer) log(`Ignoring "${answer}": a port must be a whole number from 1 to 65535.`);
   }
 
   content = upsertEnv(content, updates);
-  writeFileSync(deps.envPath, content);
+  writeFileSync(deps.envPath, content, { mode: 0o600 });
+  if (deps.platform !== "win32") {
+    try {
+      chmodSync(deps.envPath, 0o600);
+    } catch {
+      // Best effort: the file may be on a filesystem without POSIX modes.
+    }
+  }
   const keys = Object.keys(updates).map((k) => (k === "OPENROUTER_API_KEY" || k === "GATEWAY_TOKEN" ? `${k} (hidden)` : k));
   log(`\nSaved ${keys.join(", ")} to ${deps.envPath}`);
   log("Next: npm run doctor");
@@ -269,7 +313,7 @@ function checkPortFree(port: number): Promise<boolean> {
   });
 }
 
-function createTerminalAsk(): { ask: SetupDeps["ask"]; close: () => void } {
+function createTerminalAsk(): { ask: SetupDeps["ask"]; close: () => void; pause: () => void; resume: () => void } {
   let muted = false;
   const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: process.stdin.isTTY });
   const write = (rl as any)._writeToOutput?.bind(rl);
@@ -278,7 +322,7 @@ function createTerminalAsk(): { ask: SetupDeps["ask"]; close: () => void } {
   };
   // Lines are queued so piped input that arrives before a question is asked is not dropped.
   const lines: string[] = [];
-  const waiters: Array<(line: string) => void> = [];
+  const waiters: Array<(line: string | null) => void> = [];
   let ended = false;
   rl.on("line", (line) => {
     const waiter = waiters.shift();
@@ -287,7 +331,7 @@ function createTerminalAsk(): { ask: SetupDeps["ask"]; close: () => void } {
   });
   rl.on("close", () => {
     ended = true;
-    while (waiters.length) waiters.shift()!("");
+    while (waiters.length) waiters.shift()!(null);
   });
   return {
     ask: (_id, question, options) =>
@@ -295,17 +339,20 @@ function createTerminalAsk(): { ask: SetupDeps["ask"]; close: () => void } {
         process.stdout.write(`${question} `);
         const secret = Boolean(options?.secret) && Boolean(process.stdin.isTTY);
         muted = secret;
-        const finish = (line: string) => {
+        const finish = (line: string | null) => {
           muted = false;
           if (secret) process.stdout.write("\n");
           else if (!process.stdin.isTTY) process.stdout.write("\n");
           done(line);
         };
         if (lines.length) finish(lines.shift()!);
-        else if (ended) finish("");
+        else if (ended) finish(null);
         else waiters.push(finish);
       }),
     close: () => rl.close(),
+    // Hand the terminal to a child process (e.g. a CLI login) and take it back afterwards.
+    pause: () => rl.pause(),
+    resume: () => rl.resume(),
   };
 }
 
@@ -316,7 +363,14 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     ask: terminal.ask,
     envPath: resolve(root, ".env"),
     examplePath: resolve(root, ".env.example"),
-    spawnLogin: spawnLoginCommand,
+    spawnLogin: async (command) => {
+      terminal.pause();
+      try {
+        return await spawnLoginCommand(command);
+      } finally {
+        terminal.resume();
+      }
+    },
     log: (line) => console.log(line),
     fetchFn: fetch,
     credentialCheck: defaultCredentialCheck,
@@ -326,7 +380,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     randomToken: () => randomBytes(24).toString("hex"),
   })
     .catch((err) => {
-      console.error("Setup failed:", err instanceof Error ? err.message : err);
+      console.error(err instanceof SetupCancelled ? err.message : `Setup failed: ${err instanceof Error ? err.message : err}`);
       process.exitCode = 1;
     })
     .finally(() => terminal.close());

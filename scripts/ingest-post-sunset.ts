@@ -9,6 +9,8 @@
  * Indexed with Ollama nomic-embed-text:latest into data/memories.jsonl.vec.jsonl.
  */
 
+import { loadEnv } from "../src/env.js";
+import { getDefaultLtmFile } from "../src/local-ltm.js";
 import { usageLogPath } from "../src/paths.js";
 import { createReadStream } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
@@ -20,9 +22,10 @@ import { OllamaEmbedder, VectorCache } from "../src/embeddings.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
+loadEnv();
 const USAGE_LOG = usageLogPath();
-const MEMORIES_FILE = resolve(ROOT, "data/memories.jsonl");
-const VEC_FILE = resolve(ROOT, "data/memories.jsonl.vec.jsonl");
+const MEMORIES_FILE = getDefaultLtmFile();
+const VEC_FILE = `${MEMORIES_FILE}.vec.jsonl`;
 
 interface TelemetryEvent {
   type?: string;

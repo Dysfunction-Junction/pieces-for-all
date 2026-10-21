@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadIdentity } from "../src/identity.js";
@@ -43,6 +43,30 @@ test("loadIdentity - unwritable dataDir falls back to memory", () => {
   const id = loadIdentity({ dataDir: filePath, env: {} });
   assert.match(id.userId, UUID);
   assert.match(id.subscriptionId, UUID);
+});
+
+test("loadIdentity - leaves no temp files and adopts an identity another process published", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "pfa-id-"));
+  const first = loadIdentity({ dataDir, env: {} });
+  const again = loadIdentity({ dataDir, env: {} });
+  assert.equal(first.userId, again.userId);
+  assert.deepEqual(readdirSync(dataDir), ["identity.json"]);
+});
+
+test("loadIdentity - warns when the identity cannot be saved", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pfa-id-"));
+  const filePath = join(dir, "afile");
+  writeFileSync(filePath, "x");
+  const warnings: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => { warnings.push(args.join(" ")); };
+  try {
+    loadIdentity({ dataDir: filePath, env: {} });
+  } finally {
+    console.warn = original;
+  }
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /identity/i);
 });
 
 test("getDefaultUserProfile - contains no author identity", () => {

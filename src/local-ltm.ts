@@ -17,7 +17,7 @@ export interface MemorySearchResult extends MemoryEntry {
   untrusted: boolean;
 }
 
-function getDefaultLtmFile(): string {
+export function getDefaultLtmFile(): string {
   if (process.env.LOCAL_LTM_FILE && process.env.LOCAL_LTM_FILE.trim().length > 0) {
     return process.env.LOCAL_LTM_FILE.trim();
   }

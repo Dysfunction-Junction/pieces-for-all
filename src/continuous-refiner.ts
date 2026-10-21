@@ -23,6 +23,8 @@ import { createHash } from "node:crypto";
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
 import * as readline from "node:readline";
+import { loadEnv } from "./env.js";
+import { getDefaultLtmFile } from "./local-ltm.js";
 import { usageLogPath, mem0Script } from "./paths.js";
 import { OllamaEmbedder, VectorCache } from "./embeddings.js";
 
@@ -30,9 +32,11 @@ const execAsync = promisify(exec);
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
+// Standalone entry point: load .env before resolving any path from the environment.
+loadEnv();
 const USAGE_LOG = usageLogPath();
-const MEMORIES_FILE = resolve(ROOT, "data/memories.jsonl");
-const VEC_FILE = resolve(ROOT, "data/memories.jsonl.vec.jsonl");
+const MEMORIES_FILE = getDefaultLtmFile();
+const VEC_FILE = `${MEMORIES_FILE}.vec.jsonl`;
 const STATE_FILE = resolve(ROOT, "data/refiner-state.json");
 const MEM0_SCRIPT = mem0Script();
 

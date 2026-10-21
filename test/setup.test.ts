@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { providerGuides, upsertEnv, normalizeKey, probeOllama, runSetup, type SetupDeps } from "../scripts/setup.js";
+import { providerGuides, upsertEnv, normalizeKey, probeOllama, runSetup, SetupCancelled, type SetupDeps } from "../scripts/setup.js";
 
 function parse(content: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -180,4 +180,58 @@ test("runSetup - windows-only questions are skipped elsewhere and written on win
   assert.equal(env.ENABLE_DESKTOP_WATCHER, "true");
   assert.equal(env.PIECES_PROJECT_ROOTS, "C:\code");
   assert.equal(env.PIECES_PORT_GUARDIAN, "true");
+});
+
+test("runSetup - EOF cancels before anything is written", async () => {
+  const s = setup({}, { ask: async () => null });
+  await assert.rejects(() => runSetup(s.deps), SetupCancelled);
+  assert.equal(existsSync(s.envPath), false);
+  assert.deepEqual(s.logins, []);
+});
+
+test("runSetup - does not print the generated gateway token", async () => {
+  const s = setup({ provider: "openrouter", token: "y" });
+  await runSetup(s.deps);
+  assert.ok(s.logs.every((l) => !l.includes("a".repeat(48))));
+});
+
+test("runSetup - quoted empty GATEWAY_TOKEN counts as unset", async () => {
+  const s = setup({ provider: "openrouter", token: "y" });
+  writeFileSync(s.envPath, 'GATEWAY_TOKEN=""\n');
+  await runSetup(s.deps);
+  assert.match(parse(s.read()).GATEWAY_TOKEN, /^[0-9a-f]{48}$/);
+});
+
+test("runSetup - rerun keeps the configured provider when Enter is pressed", async () => {
+  const s = setup({ token: "n" }, { credentialCheck: (p) => p === "claude" });
+  writeFileSync(s.envPath, "REASONING_PROVIDER=codex\n");
+  await runSetup(s.deps);
+  assert.equal(parse(s.read()).REASONING_PROVIDER, "codex");
+});
+
+test("runSetup - declining a previously enabled Windows feature turns it off", async () => {
+  const s = setup({ watcher: "n", guardian: "n", provider: "openrouter", token: "n" }, { platform: "win32" });
+  writeFileSync(s.envPath, "ENABLE_DESKTOP_WATCHER=true\nPIECES_PORT_GUARDIAN=true\n");
+  await runSetup(s.deps);
+  const env = parse(s.read());
+  assert.equal(env.ENABLE_DESKTOP_WATCHER, "false");
+  assert.equal(env.PIECES_PORT_GUARDIAN, "false");
+});
+
+test("runSetup - rejects out-of-range gateway ports", async () => {
+  const s = setup({ port: "99999", provider: "openrouter", token: "n" }, { portFree: async () => false });
+  await runSetup(s.deps);
+  assert.equal(parse(s.read()).PORT, undefined);
+});
+
+test("runSetup - asks for a PiecesOS URL when none answers", async () => {
+  const s = setup({ piecesUrl: "http://127.0.0.1:4242", provider: "openrouter", token: "n" }, { fetchFn: fetchOn([]) });
+  await runSetup(s.deps);
+  assert.equal(parse(s.read()).PIECES_BASE_URL, "http://127.0.0.1:4242");
+});
+
+test("runSetup - .env is owner-only on POSIX", { skip: process.platform === "win32" }, async () => {
+  const s = setup({ provider: "openrouter", key: "sk-or-v1-x", token: "n" });
+  await runSetup(s.deps);
+  assert.equal(statSync(s.envPath).mode & 0o777, 0o600);
 });
