@@ -9,3 +9,4 @@ ANTIGRAVITY_BRIEF.md
 
 # local helper that writes .env from the Hermes env file
 scripts/_write_env.mjs
+.superpowers/

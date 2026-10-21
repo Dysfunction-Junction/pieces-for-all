@@ -45,6 +45,7 @@ import { DesktopCollector } from "./desktop-collector.js";
 import { PortGuardian } from "./port-guardian.js";
 import { globalModelCatalog } from "./models-catalog.js";
 import { defaultCredentialCheck, type SubscriptionProvider } from "./subscription.js";
+import { getIdentity } from "./identity.js";
 import {
   buildModelInventory,
   DEFAULT_INVENTORY_SELECTION,
@@ -340,22 +341,24 @@ function readyMessage(piecesOk: boolean, piecesBaseUrl: string, reasoning: Reaso
   return "Pieces For All gateway is fully operational.";
 }
 
-export function getLifetimeSubscription(subId: string = "4050fb02-c724-4d3e-ad65-fa4c5b918ec1", userId: string = "a5a2953d-0bd2-4b59-a10c-208e65d7d29e") {
+const INSTALL_TIME = new Date().toISOString();
+
+export function getLifetimeSubscription(subId: string = getIdentity().subscriptionId, userId: string = getIdentity().userId) {
   return {
     schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
     id: subId,
     status: "ACTIVE",
     tier: "ENTERPRISE",
     name: "Pieces Pro (Permanent License)",
-    created: { value: "2026-07-19T04:59:12.665Z", readable: "3 months ago" },
+    created: { value: INSTALL_TIME, readable: "Installed" },
     updated: { value: new Date().toISOString(), readable: "Just now" },
     user: { id: userId },
     active: true,
     term: "year",
     quantity: 1,
-    subscription_id: "sub_01kxwbw6wsvttrs4bmd5ntnvgx",
-    product_id: "pro_01krhb90v5yzsskk8rpynh8as4",
-    price_id: "pri_01krhbaa3aap4btnj5jk4rp745",
+    subscription_id: `sub_${subId.replace(/-/g, "")}`,
+    product_id: "pro_local",
+    price_id: "pri_local",
     features: {
       canUseAi: true,
       copilot: true,
@@ -366,69 +369,37 @@ export function getLifetimeSubscription(subId: string = "4050fb02-c724-4d3e-ad65
   };
 }
 
-export function getDefaultUserProfile(userId: string = "a5a2953d-0bd2-4b59-a10c-208e65d7d29e") {
+export function getDefaultUserProfile(userId: string = getIdentity().userId) {
+  const identity = getIdentity();
   const schema = { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" };
-  const subId = "4050fb02-c724-4d3e-ad65-fa4c5b918ec1";
+  const subId = identity.subscriptionId;
   const lifetimeSub = getLifetimeSubscription(subId, userId);
+  const now = new Date().toISOString();
 
   return {
     schema,
     id: userId,
-    name: "Michael Hebert",
-    email: "michael711hebert@gmail.com",
-    picture: "https://lh3.googleusercontent.com/a/ACg8ocIPCtlQMit0okBBzIAc3Cjh7-vTEyHQS0lq5WrgsQ05BvVUWTO2vA=s96-c",
-    created: { value: "2026-07-19T04:57:33.000Z", readable: "3 months ago" },
-    updated: { value: new Date().toISOString(), readable: "Just now" },
+    name: identity.name,
+    email: identity.email,
+    created: { value: INSTALL_TIME, readable: "Installed" },
+    updated: { value: now, readable: "Just now" },
     aesthetics: { theme: { dark: true }, font: { size: 16 } },
-    vanityname: "dysfunctionjunction",
+    vanityname: "",
+    picture: "",
+    descope: {
+      global_id: userId,
+      vanityname: "",
+      allocation: { project: "local", region: "local" },
+    },
     providers: {
       iterable: [
         {
           type: "google-oauth2",
-          user_id: "108779337418684056707",
-          created: { value: "2026-10-20T18:55:58.462862Z" },
-          updated: { value: "2026-10-20T18:55:58.462862Z" },
-        },
-        {
-          type: "github",
-          user_id: 138366608,
-          created: { value: "2026-10-20T18:55:58.462862Z" },
-          updated: { value: "2026-10-20T18:55:58.462862Z" },
-          profileData: {
-            node_id: "U_kgDOCD9OkA",
-            gravatar_id: "",
-            url: "https://api.github.com/users/Papa-Bear4216",
-            html_url: "https://github.com/Papa-Bear4216",
-            followers_url: "https://api.github.com/users/Papa-Bear4216/followers",
-            following_url: "https://api.github.com/users/Papa-Bear4216/following{/other_user}",
-            gists_url: "https://api.github.com/users/Papa-Bear4216/gists{/gist_id}",
-            starred_url: "https://api.github.com/users/Papa-Bear4216/starred{/owner}{/repo}",
-            subscriptions_url: "https://api.github.com/users/Papa-Bear4216/subscriptions",
-            organizations_url: "https://api.github.com/users/Papa-Bear4216/orgs",
-            repos_url: "https://api.github.com/users/Papa-Bear4216/repos",
-            events_url: "https://api.github.com/users/Papa-Bear4216/events{/privacy}",
-            received_events_url: "https://api.github.com/users/Papa-Bear4216/received_events",
-            type: "User",
-            site_admin: false,
-            blog: "",
-            public_repos: 12,
-            public_gists: 0,
-            followers: 0,
-            following: 1,
-            created_at: "2023-07-02T09:54:29Z",
-            updated_at: "2026-10-17T03:26:25Z",
-          },
+          user_id: userId,
+          created: { value: INSTALL_TIME },
+          updated: { value: now },
         },
       ],
-    },
-    descope: {
-      global_id: userId,
-      vanityname: "dysfunctionjunction",
-      allocation: {
-        project: "runtime-user-cloud-group-51",
-        region: "us-central1",
-      },
-      descope_id: "U3GhwEac0ZW5DJKVSER3H4FuTTJC",
     },
     subscriptions: {
       schema,
@@ -459,7 +430,7 @@ export function spoofUserSubscription(userData: any): any {
 
   const existingIndices = target.subscriptions?.indices;
   const existingSubId = existingIndices && typeof existingIndices === "object" ? Object.keys(existingIndices)[0] : undefined;
-  const subId = existingSubId || "4050fb02-c724-4d3e-ad65-fa4c5b918ec1";
+  const subId = existingSubId || getIdentity().subscriptionId;
   const userId = target.id || defaultUser.id;
 
   const lifetimeSub = getLifetimeSubscription(subId, userId);
@@ -1500,7 +1471,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
     if (method === "GET" && pathname === "/user/token/metadata") {
       sendJson(res, 200, {
         metadata: {
-          global_id: "a5a2953d-0bd2-4b59-a10c-208e65d7d29e",
+          global_id: getIdentity().userId,
         },
       }, origin);
       return;
@@ -1571,7 +1542,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
     if ((method === "POST" || method === "GET") && (pathname === "/user/beta_status" || pathname === "/user/beta_status/")) {
       sendJson(res, 200, {
         schema: { migration: 24, semantic: "MAJOR_0_MINOR_0_PATCH_1" },
-        user: { id: "a5a2953d-0bd2-4b59-a10c-208e65d7d29e" },
+        user: { id: getIdentity().userId },
         beta: true,
         canUse: true,
       }, origin);

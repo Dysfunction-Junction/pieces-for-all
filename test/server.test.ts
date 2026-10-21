@@ -1,3 +1,4 @@
+import { getIdentity } from "../src/identity.js";
 import "./setup-ltm.js"; // must stay first: redirects memory.add away from the tracked data file
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -1426,7 +1427,7 @@ test("Server /user/token/metadata and /entities - fast authentication endpoints 
       path: "/user/token/metadata",
     });
     assert.equal(metaRes.status, 200);
-    assert.equal(metaRes.body.metadata.global_id, "a5a2953d-0bd2-4b59-a10c-208e65d7d29e");
+    assert.equal(metaRes.body.metadata.global_id, getIdentity().userId);
 
     const featResPost = await makeLocalRequest(srv, {
       method: "POST",

@@ -19,6 +19,7 @@ async function main() {
   await import("./desktop-collector.test.js");
   await import("./triad-fusion.test.js");
   await import("./port-guardian.test.js");
+  await import("./identity.test.js");
 }
 
 main().catch((err) => {
