@@ -528,6 +528,8 @@ export class DesktopCollector {
         await this.ingestDesktopEvent(event);
         seen.add(key);
         count++;
+        // Persist as we go so a hard stop (kill, crash) does not make the next run resend these.
+        if (count % 5 === 0) await this.saveBackfillSeen(seen);
         if (this.backfillDelayMs > 0) await new Promise((done) => setTimeout(done, this.backfillDelayMs));
       }
     } finally {

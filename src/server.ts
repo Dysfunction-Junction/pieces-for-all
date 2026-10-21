@@ -2075,6 +2075,35 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
       // Client to Target: direct pipe
       clientSocket.pipe(targetSocket);
 
+      // Opt-in, read-only tee of the pipeline stream (standup / summaries) for protocol debugging.
+      if (targetPath.startsWith("/pipeline/stream") && process.env.PIECES_DEBUG_PIPELINE_STREAM === "1") {
+        const show = (dir: string, opcode: number, payload: Buffer) =>
+          console.log(`[pipeline-stream] ${dir} op=${opcode} ${payload.toString("utf8").slice(0, 4000)}`);
+        let fromClient: Buffer = Buffer.alloc(0);
+        clientSocket.on("data", (chunk: Buffer) => {
+          fromClient = Buffer.concat([fromClient, chunk]);
+          for (let f = parseClientWsFrame(fromClient); f; f = parseClientWsFrame(fromClient)) {
+            fromClient = Buffer.from(f.remaining);
+            if (f.opcode === 1) show("client->pieces", f.opcode, f.payload);
+          }
+        });
+        let fromPieces: Buffer = Buffer.alloc(0);
+        let sawHeader = false;
+        targetSocket.on("data", (chunk: Buffer) => {
+          fromPieces = Buffer.concat([fromPieces, chunk]);
+          if (!sawHeader) {
+            const end = fromPieces.indexOf("\r\n\r\n");
+            if (end === -1) return;
+            fromPieces = Buffer.from(fromPieces.subarray(end + 4));
+            sawHeader = true;
+          }
+          for (let f = parseServerWsFrame(Buffer.from(fromPieces)); f; f = parseServerWsFrame(Buffer.from(fromPieces))) {
+            fromPieces = Buffer.from(f.remaining);
+            if (f.opcode === 1) show("pieces->client", f.opcode, f.payload);
+          }
+        });
+      }
+
       if (!isUserStream && !isWpeStatusStream) {
         targetSocket.pipe(clientSocket);
         return;
