@@ -214,7 +214,33 @@ export function initializedFrame(requestId: string): string {
 export function completedFrame(requestId: string, summaryId: string, reference?: unknown): string {
   const summary: Record<string, unknown> = { schema: SCHEMA, id: summaryId };
   if (reference !== undefined && reference !== null) summary.reference = reference;
-  return JSON.stringify({ request: requestId, status: "COMPLETED", statusCode: 204, summary });
+  // Desktop logs "COMPLETED with summaryId=" but the carrying field is not documented, so the id travels under every plausible name.
+  return JSON.stringify({
+    request: requestId,
+    status: "COMPLETED",
+    statusCode: 204,
+    summaryId,
+    summaryIds: [summaryId],
+    summary_id: summaryId,
+    id: summaryId,
+    identifier: summaryId,
+    workstreamSummaryId: summaryId,
+    workstream_summary_id: summaryId,
+    summary,
+    output: {
+      summaryId,
+      summaryIds: [summaryId],
+      summary_id: summaryId,
+      id: summaryId,
+      identifier: summaryId,
+      summary: summaryId,
+      workstreamSummaryId: summaryId,
+      workstreamSummary: summary,
+      summaries: [summary],
+    },
+    summaries: [summary],
+    workstreamSummary: summary,
+  });
 }
 
 export function failedFrame(requestId: string, message: string): string {
