@@ -842,14 +842,10 @@ export function createGatewayApp(config: ServerConfig = {}) {
       return;
     }
 
-    // 4. Token Authentication Check (if configured). Loopback delegation from
-    // the Lubuntu gateway is already authenticated at that front door.
-    const remoteAddr = req.socket.remoteAddress ?? "";
-    const loopbackDelegate = req.method === "POST"
-      && (req.url ?? "").split("?")[0] === "/mishmash/delegate"
-      && (remoteAddr === "127.0.0.1" || remoteAddr === "::1" || remoteAddr === "::ffff:127.0.0.1")
-      && isTrustedDelegateRequest(req.headers, req.socket.localPort);
-    if (gatewayToken && gatewayToken.trim().length > 0 && !loopbackDelegate) {
+    // 4. Token Authentication Check (if configured). Loopback callers get no exemption:
+    // any local process (or a hostile page via DNS rebinding) is otherwise indistinguishable
+    // from the trusted daemon, so the delegate endpoint needs the same token as everything else.
+    if (gatewayToken && gatewayToken.trim().length > 0) {
       const authHeader = req.headers.authorization;
       const customToken = req.headers["x-gateway-token"];
       const providedToken = authHeader?.startsWith("Bearer ")
@@ -931,6 +927,11 @@ export function createGatewayApp(config: ServerConfig = {}) {
             "pattern-analyzer",
             "registry-app",
           ]);
+          // `from` is self-declared, so memory writes also require a configured, verified token.
+          if (!gatewayToken || gatewayToken.trim().length === 0) {
+            sendJson(res, 401, { error: "memory.add requires GATEWAY_TOKEN to be configured" }, origin);
+            return;
+          }
           const caller = typeof body.from === "string" ? body.from : "";
           if (!allowedCallers.has(caller)) {
             sendJson(res, 403, { error: `caller '${caller}' is not authorized to write to memory` }, origin);
@@ -2356,7 +2357,7 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
       console.log(`[pieces-for-all] Ask:    POST http://${host}:${actualPort}/ask`);
 
       if (!gatewayToken) {
-        console.log("[pieces-for-all] Notice: No GATEWAY_TOKEN configured; loopback callers can access /ask without auth.");
+        console.log("[pieces-for-all] Notice: No GATEWAY_TOKEN configured; /ask is open to loopback callers and memory.add is refused.");
       }
 
       // Desktop context watcher is opt-in and Windows-only

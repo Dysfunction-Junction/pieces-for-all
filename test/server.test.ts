@@ -768,6 +768,7 @@ test("loopback /mishmash/delegate answers a ping without calling a model", async
     const res = await makeLocalRequest(srv, {
       method: "POST",
       path: "/mishmash/delegate",
+      headers: { Authorization: "Bearer ask-token" },
       body: {
         v: 1,
         id: "0123456789abcdef",
@@ -806,6 +807,7 @@ test("loopback /mishmash/delegate status reports Pieces reachability without a m
     const res = await makeLocalRequest(srv, {
       method: "POST",
       path: "/mishmash/delegate",
+      headers: { Authorization: "Bearer ask-token" },
       body: {
         v: 1,
         id: "0123456789abcdef",
@@ -830,6 +832,7 @@ test("loopback /mishmash/delegate memory stores and searches local LTM without c
   const app = createGatewayApp({
     piecesClient: pieces,
     openRouterClient: new OpenRouterClient({ apiKey: "" }),
+    gatewayToken: "ask-token",
   });
   const srv = createServer(app.handleRequest);
   await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
@@ -838,6 +841,7 @@ test("loopback /mishmash/delegate memory stores and searches local LTM without c
     const addRes = await makeLocalRequest(srv, {
       method: "POST",
       path: "/mishmash/delegate",
+      headers: { Authorization: "Bearer ask-token" },
       body: {
         v: 1,
         id: "mem-add-1",
@@ -862,6 +866,7 @@ test("loopback /mishmash/delegate memory stores and searches local LTM without c
     const searchRes = await makeLocalRequest(srv, {
       method: "POST",
       path: "/mishmash/delegate",
+      headers: { Authorization: "Bearer ask-token" },
       body: {
         v: 1,
         id: "mem-search-1",
@@ -888,6 +893,7 @@ test("loopback /mishmash/delegate memory stores and searches local LTM without c
     const badAdd = await makeLocalRequest(srv, {
       method: "POST",
       path: "/mishmash/delegate",
+      headers: { Authorization: "Bearer ask-token" },
       body: {
         v: 1,
         id: "mem-bad-1",
@@ -904,6 +910,7 @@ test("loopback /mishmash/delegate memory stores and searches local LTM without c
     const unauthAdd = await makeLocalRequest(srv, {
       method: "POST",
       path: "/mishmash/delegate",
+      headers: { Authorization: "Bearer ask-token" },
       body: {
         v: 1,
         id: "mem-unauth-1",
@@ -920,6 +927,7 @@ test("loopback /mishmash/delegate memory stores and searches local LTM without c
     const emptySearch = await makeLocalRequest(srv, {
       method: "POST",
       path: "/mishmash/delegate",
+      headers: { Authorization: "Bearer ask-token" },
       body: {
         v: 1,
         id: "mem-bad-search-1",
@@ -936,6 +944,7 @@ test("loopback /mishmash/delegate memory stores and searches local LTM without c
     const badAction = await makeLocalRequest(srv, {
       method: "POST",
       path: "/mishmash/delegate",
+      headers: { Authorization: "Bearer ask-token" },
       body: {
         v: 1,
         id: "mem-bad-act-1",
@@ -956,10 +965,39 @@ test("loopback /mishmash/delegate memory stores and searches local LTM without c
 
 
 
+test("memory.add is refused with 401 when no gateway token is configured", async () => {
+  const app = createGatewayApp({
+    piecesClient: new PiecesClient({ baseUrl: "http://127.0.0.1:1" }),
+    openRouterClient: new OpenRouterClient({ apiKey: "" }),
+    gatewayToken: "",
+  });
+  const srv = createServer(app.handleRequest);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    const res = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/mishmash/delegate",
+      body: {
+        v: 1,
+        id: "mem-notoken-1",
+        from: "pieces-android-companion-seamless",
+        to: "pieces-for-all",
+        capability: "memory",
+        action: "memory",
+        payload: { action: "add", title: "t", body: "b" },
+      },
+    });
+    assert.equal(res.status, 401);
+  } finally {
+    srv.close();
+  }
+});
+
 test("loopback /mishmash/delegate answers 400 (not a crash) for non-object JSON bodies", async () => {
   const app = createGatewayApp({
     piecesClient: new PiecesClient({ baseUrl: "http://127.0.0.1:1", fetchFn: async () => { throw new Error("no"); } }),
     openRouterClient: new OpenRouterClient({ apiKey: "" }),
+    gatewayToken: "ask-token",
   });
   const srv = createServer(app.handleRequest);
   await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
@@ -968,6 +1006,7 @@ test("loopback /mishmash/delegate answers 400 (not a crash) for non-object JSON 
       const res = await makeLocalRequest(srv, {
         method: "POST",
         path: "/mishmash/delegate",
+        headers: { Authorization: "Bearer ask-token" },
         rawBody: body,
       } as any);
       assert.equal(res.status, 400, `body ${body}`);
@@ -1001,8 +1040,22 @@ test("/mishmash/delegate refuses browser-origin and rebound-host requests even f
     payload: {},
   };
   try {
-    // a plain local call still works without the token
-    const ok = await makeLocalRequest(srv, { method: "POST", path: "/mishmash/delegate", body: envelope });
+    // loopback is not an exemption: no token or a wrong token is refused
+    const noToken = await makeLocalRequest(srv, { method: "POST", path: "/mishmash/delegate", body: envelope });
+    assert.equal(noToken.status, 401);
+    const wrongToken = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/mishmash/delegate",
+      body: envelope,
+      headers: { Authorization: "Bearer wrong-token" },
+    });
+    assert.equal(wrongToken.status, 401);
+    const ok = await makeLocalRequest(srv, {
+      method: "POST",
+      path: "/mishmash/delegate",
+      body: envelope,
+      headers: { Authorization: "Bearer ask-token" },
+    });
     assert.equal(ok.status, 200);
 
     // a page served from ANY localhost port passes the generic Origin allowlist, so only the delegate guard stops it
@@ -1010,7 +1063,7 @@ test("/mishmash/delegate refuses browser-origin and rebound-host requests even f
       method: "POST",
       path: "/mishmash/delegate",
       body: envelope,
-      headers: { Origin: "http://localhost:5173" },
+      headers: { Origin: "http://localhost:5173", Authorization: "Bearer ask-token" },
     });
     assert.notEqual(browser.status, 200);
     assert.ok(browser.status === 401 || browser.status === 403);
@@ -1020,7 +1073,7 @@ test("/mishmash/delegate refuses browser-origin and rebound-host requests even f
       method: "POST",
       path: "/mishmash/delegate",
       body: envelope,
-      headers: { Host: "127.0.0.1:9" },
+      headers: { Host: "127.0.0.1:9", Authorization: "Bearer ask-token" },
     });
     assert.notEqual(wrongPort.status, 200);
     assert.ok(wrongPort.status === 401 || wrongPort.status === 403);
