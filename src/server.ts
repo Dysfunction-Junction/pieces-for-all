@@ -7,7 +7,7 @@
  *
  * Security & Reliability Features:
  * - Strict Host & Origin validation (guards against browser DNS-rebinding and cross-origin attacks)
- * - Optional Gateway Token authentication (GATEWAY_TOKEN env)
+ * - Dedicated Memory Gateway Token authentication (MEMORY_GATEWAY_TOKEN env)
  * - Strict Content-Type enforcement (blocks simple text/plain CORS bypasses)
  * - Streaming body byte-cap with HTTP 413
  * - Client disconnect propagation (aborts downstream inference to conserve user credits)
@@ -787,7 +787,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
         : null;
   const memoryLogPath = config.memoryLogPath ?? DEFAULT_MEMORY_LOG;
   const saveMemoriesToPieces = config.saveMemoriesToPieces ?? true;
-  const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
+  const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : process.env.MEMORY_GATEWAY_TOKEN;
   const startTime = Date.now();
   let activeInferences = 0;
   let currentInventorySelection: InventorySelection = DEFAULT_INVENTORY_SELECTION;
@@ -929,7 +929,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
           ]);
           // `from` is self-declared, so memory writes also require a configured, verified token.
           if (!gatewayToken || gatewayToken.trim().length === 0) {
-            sendJson(res, 401, { error: "memory.add requires GATEWAY_TOKEN to be configured" }, origin);
+            sendJson(res, 401, { error: "memory.add requires MEMORY_GATEWAY_TOKEN to be configured" }, origin);
             return;
           }
           const caller = typeof body.from === "string" ? body.from : "";
@@ -1910,7 +1910,11 @@ export function isTrustedDelegateRequest(headers: IncomingMessage["headers"], po
   );
 }
 
-export function startGatewayServer(config: ServerConfig = {}): Promise<{ server: Server; port: number; host: string }> {
+export async function startGatewayServer(config: ServerConfig = {}): Promise<{ server: Server; port: number; host: string }> {
+  const token = (config.gatewayToken ?? process.env.MEMORY_GATEWAY_TOKEN ?? "").trim();
+  if (!token && process.env.MEMORY_GATEWAY_INSECURE_DEV !== "1") {
+    throw new Error("MEMORY_GATEWAY_TOKEN is required; MEMORY_GATEWAY_INSECURE_DEV=1 permits explicit insecure development only");
+  }
   const parsedPort = process.env.PORT ? parseInt(process.env.PORT, 10) : NaN;
   const port = config.port ?? (!Number.isNaN(parsedPort) ? parsedPort : DEFAULT_PORT);
   const host = config.host ?? DEFAULT_HOST;
@@ -2321,7 +2325,7 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
     }
   });
 
-  const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
+  const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : process.env.MEMORY_GATEWAY_TOKEN;
 
   return new Promise((resolve, reject) => {
     const onStartupError = (err: Error) => reject(err);
@@ -2357,7 +2361,7 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
       console.log(`[pieces-for-all] Ask:    POST http://${host}:${actualPort}/ask`);
 
       if (!gatewayToken) {
-        console.log("[pieces-for-all] Notice: No GATEWAY_TOKEN configured; /ask is open to loopback callers and memory.add is refused.");
+        console.log("[pieces-for-all] Explicit MEMORY_GATEWAY_INSECURE_DEV override: unauthenticated development mode.");
       }
 
       // Desktop context watcher is opt-in and Windows-only
