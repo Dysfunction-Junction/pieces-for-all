@@ -235,13 +235,14 @@ export async function runSetup(deps: SetupDeps): Promise<void> {
     updates.PIECES_BASE_URL = answer || foundPieces;
   }
 
-  if (!existing("GATEWAY_TOKEN")) {
-    const answer = await ask("token", "Generate a gateway access token? Clients must send it as a Bearer token. [Y/n]");
-    if (yes(answer, true)) {
-      const token = deps.randomToken();
-      updates.GATEWAY_TOKEN = token;
-      log("A gateway token was saved to .env. Clients send it as 'Authorization: Bearer <token>'.");
-    }
+  if (!existing("MEMORY_GATEWAY_TOKEN")) {
+    const renamed = existing("GATEWAY_TOKEN") || existing("PIECES_GATEWAY_TOKEN");
+    updates.MEMORY_GATEWAY_TOKEN = renamed || deps.randomToken();
+    log(
+      renamed
+        ? "GATEWAY_TOKEN is now MEMORY_GATEWAY_TOKEN. Your token was copied to the new name in .env."
+        : "A gateway token was saved to .env as MEMORY_GATEWAY_TOKEN. Clients send it as 'Authorization: Bearer <token>'."
+    );
   }
 
   const name = (await ask("name", "Your name as shown in Pieces Desktop (optional):")).trim();
@@ -272,7 +273,7 @@ export async function runSetup(deps: SetupDeps): Promise<void> {
     }
     const guardian = await ask(
       "guardian",
-      "Let the gateway rewrite the Pieces Desktop port file so Desktop talks to it? This edits another app's config. [y/N]"
+      "Let the gateway rewrite the Pieces Desktop port file so Desktop talks to it? This edits another app's config. Desktop cannot send the gateway token, so this also needs MEMORY_GATEWAY_INSECURE_DEV=1 and no token. [y/N]"
     );
     if (yes(guardian, false)) updates.PIECES_PORT_GUARDIAN = "true";
     else if (existing("PIECES_PORT_GUARDIAN") === "true") updates.PIECES_PORT_GUARDIAN = "false";
@@ -299,7 +300,7 @@ export async function runSetup(deps: SetupDeps): Promise<void> {
     }
   }
   writeFileSync(deps.envPath, content, { mode: 0o600 });
-  const keys = Object.keys(updates).map((k) => (k === "OPENROUTER_API_KEY" || k === "GATEWAY_TOKEN" ? `${k} (hidden)` : k));
+  const keys = Object.keys(updates).map((k) => (k === "OPENROUTER_API_KEY" || k === "MEMORY_GATEWAY_TOKEN" ? `${k} (hidden)` : k));
   log(`\nSaved ${keys.join(", ")} to ${deps.envPath}`);
   log("Next: npm run doctor");
 }

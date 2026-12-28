@@ -1,5 +1,7 @@
 # Pieces for All (Prototype)
 
+**Status:** active prototype.
+
 > **Local Memory + Bring-Your-Own-Key LLM Reasoning for PiecesOS**
 > *Decentralized architecture combining local memory context with user-owned OpenRouter reasoning.*
 
@@ -110,7 +112,8 @@ Every setting is an environment variable, usually kept in `.env`. The full list 
 | `OPENROUTER_MODEL` | `meta-llama/llama-3.3-70b-instruct:free` | Model slug |
 | `PIECES_BASE_URL` | `http://127.0.0.1:39300` | Where PiecesOS listens |
 | `PORT` | `39400` | Gateway port |
-| `GATEWAY_TOKEN` | none | When set, `/ask` requires `Authorization: Bearer <token>` |
+| `MEMORY_GATEWAY_TOKEN` | none, required | The gateway does not start without it. Every request and WebSocket needs `Authorization: Bearer <token>` or `x-gateway-token: <token>`. Only the web page at `/ui` opens without it, and the page then asks for it. `npm run setup` creates one, or copies an old `GATEWAY_TOKEN` to this name |
+| `MEMORY_GATEWAY_INSECURE_DEV` | none | `1` lets the gateway start without a token, for local development only |
 | `PIECES_USER_NAME`, `PIECES_USER_EMAIL` | `Pieces User`, empty | Shown in Pieces Desktop |
 | `LOCAL_LTM_FILE` | `data/memories.jsonl` | Local memory file |
 | `EXOCORTEX_EMBEDDINGS` | `1` | Set `0` if you do not run Ollama |
@@ -120,7 +123,7 @@ Every setting is an environment variable, usually kept in `.env`. The full list 
 **Opt-in Windows features** (off unless set to `true`):
 
 - `ENABLE_DESKTOP_WATCHER` captures the active window, PowerShell history and git repos into local memory. `PIECES_PROJECT_ROOTS` picks the folders scanned (default `~/projects` and `~/Desktop/projects`); `PIECES_USAGE_LOG` sets where activity is logged.
-- `PIECES_PORT_GUARDIAN` rewrites Pieces Desktop's port file so Desktop talks to this gateway. This edits another app's config, so leave it off unless you want that.
+- `PIECES_PORT_GUARDIAN` rewrites Pieces Desktop's port file so Desktop talks to this gateway. This edits another app's config, so leave it off unless you want that. Desktop cannot send the gateway token, so it can use this gateway only with `MEMORY_GATEWAY_INSECURE_DEV=1` and no token.
 
 ---
 
@@ -130,7 +133,7 @@ Every setting is an environment variable, usually kept in `.env`. The full list 
 ```bash
 curl http://127.0.0.1:39400/health
 ```
-If you set `GATEWAY_TOKEN`, add `-H "Authorization: Bearer <token>"` to this and every other request below.
+Add `-H "Authorization: Bearer <your MEMORY_GATEWAY_TOKEN>"` to this and every other request below. The web page at http://127.0.0.1:39400/ui asks for the token once per tab.
 
 Example response:
 ```json
@@ -185,6 +188,8 @@ Example response:
 ```bash
 npm test
 ```
+Tests use a temporary home folder and memory file (`test/isolate.ts`), so they do not touch your real data or your `.env`. CI runs the type check and the tests on Linux and Windows for each pull request.
+
 Runs the unit and integration tests covering OpenRouter errors (401, 402, 429, timeouts, cancellation), subscription CLI routing, key privacy, PiecesOS readiness polling, offline fallbacks, DNS-rebinding / Host security, loopback origins, model allowlisting, and grounded response synthesis.
 
 ---

@@ -7,7 +7,7 @@
  *
  * Security & Reliability Features:
  * - Strict Host & Origin validation (guards against browser DNS-rebinding and cross-origin attacks)
- * - Optional Gateway Token authentication (GATEWAY_TOKEN env)
+ * - Dedicated Memory Gateway Token authentication (MEMORY_GATEWAY_TOKEN env)
  * - Strict Content-Type enforcement (blocks simple text/plain CORS bypasses)
  * - Streaming body byte-cap with HTTP 413
  * - Client disconnect propagation (aborts downstream inference to conserve user credits)
@@ -67,6 +67,23 @@ function safeCompareTokens(a: string, b: string): boolean {
   const bufB = Buffer.from(b, "utf8");
   if (bufA.length !== bufB.length) return false;
   return timingSafeEqual(bufA, bufB);
+}
+
+/** True when the request carries the gateway token as a bearer token or in x-gateway-token. */
+function hasGatewayToken(headers: IncomingMessage["headers"], gatewayToken: string): boolean {
+  const custom = headers["x-gateway-token"];
+  const provided = headers.authorization?.startsWith("Bearer ")
+    ? headers.authorization.slice(7).trim()
+    : typeof custom === "string"
+      ? custom.trim()
+      : "";
+  return provided.length > 0 && safeCompareTokens(provided, gatewayToken.trim());
+}
+
+/** The token is for this gateway only. Call this after the check, so that proxied requests do not carry it to PiecesOS. */
+function dropGatewayToken(headers: IncomingMessage["headers"]): void {
+  delete headers.authorization;
+  delete headers["x-gateway-token"];
 }
 
 export const DEFAULT_PORT = 39400;
@@ -154,7 +171,6 @@ export function sendJson(
   res.end(json);
 }
 
-const CRLF = String.fromCharCode(13, 10);
 
 function isOriginAllowed(origin: string | undefined): boolean {
   if (!origin) return true; // Direct CLI/curl or non-browser requests have no Origin
@@ -787,7 +803,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
         : null;
   const memoryLogPath = config.memoryLogPath ?? DEFAULT_MEMORY_LOG;
   const saveMemoriesToPieces = config.saveMemoriesToPieces ?? true;
-  const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
+  const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : process.env.MEMORY_GATEWAY_TOKEN;
   const startTime = Date.now();
   let activeInferences = 0;
   let currentInventorySelection: InventorySelection = DEFAULT_INVENTORY_SELECTION;
@@ -845,19 +861,16 @@ export function createGatewayApp(config: ServerConfig = {}) {
     // 4. Token Authentication Check (if configured). Loopback callers get no exemption:
     // any local process (or a hostile page via DNS rebinding) is otherwise indistinguishable
     // from the trusted daemon, so the delegate endpoint needs the same token as everything else.
-    if (gatewayToken && gatewayToken.trim().length > 0) {
-      const authHeader = req.headers.authorization;
-      const customToken = req.headers["x-gateway-token"];
-      const providedToken = authHeader?.startsWith("Bearer ")
-        ? authHeader.slice(7).trim()
-        : typeof customToken === "string"
-        ? customToken.trim()
-        : null;
-
-      if (!providedToken || !safeCompareTokens(providedToken, gatewayToken.trim())) {
+    // The web page itself is public: it holds no data, and it asks for the token before it loads any.
+    const isWebPage =
+      req.method === "GET" &&
+      (req.url === "/ui" || (req.url === "/" && (req.headers.accept ?? "").toLowerCase().includes("text/html")));
+    if (!isWebPage && gatewayToken && gatewayToken.trim().length > 0) {
+      if (!hasGatewayToken(req.headers, gatewayToken)) {
         sendJson(res, 401, { error: "Unauthorized: Invalid or missing gateway authentication token" }, origin);
         return;
       }
+      dropGatewayToken(req.headers);
     }
 
     let parsedUrl: URL;
@@ -929,7 +942,7 @@ export function createGatewayApp(config: ServerConfig = {}) {
           ]);
           // `from` is self-declared, so memory writes also require a configured, verified token.
           if (!gatewayToken || gatewayToken.trim().length === 0) {
-            sendJson(res, 401, { error: "memory.add requires GATEWAY_TOKEN to be configured" }, origin);
+            sendJson(res, 401, { error: "memory.add requires MEMORY_GATEWAY_TOKEN to be configured" }, origin);
             return;
           }
           const caller = typeof body.from === "string" ? body.from : "";
@@ -1910,7 +1923,16 @@ export function isTrustedDelegateRequest(headers: IncomingMessage["headers"], po
   );
 }
 
-export function startGatewayServer(config: ServerConfig = {}): Promise<{ server: Server; port: number; host: string }> {
+export async function startGatewayServer(config: ServerConfig = {}): Promise<{ server: Server; port: number; host: string }> {
+  const token = (config.gatewayToken ?? process.env.MEMORY_GATEWAY_TOKEN ?? "").trim();
+  if (!token && process.env.MEMORY_GATEWAY_INSECURE_DEV !== "1") {
+    const renamed = process.env.GATEWAY_TOKEN || process.env.PIECES_GATEWAY_TOKEN;
+    throw new Error(
+      "MEMORY_GATEWAY_TOKEN is required; MEMORY_GATEWAY_INSECURE_DEV=1 permits explicit insecure development only. " +
+        (renamed ? "GATEWAY_TOKEN is now MEMORY_GATEWAY_TOKEN: run `npm run setup` to move it." : "Run `npm run setup` to create one.")
+    );
+  }
+  const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : process.env.MEMORY_GATEWAY_TOKEN;
   const parsedPort = process.env.PORT ? parseInt(process.env.PORT, 10) : NaN;
   const port = config.port ?? (!Number.isNaN(parsedPort) ? parsedPort : DEFAULT_PORT);
   const host = config.host ?? DEFAULT_HOST;
@@ -1945,6 +1967,20 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
 
   server.on("upgrade", (req: IncomingMessage, clientSocket: Duplex, head: Buffer) => {
     console.log(`[gateway] WS UPGRADE: ${req.url}`);
+    // Upgrades do not pass through handleRequest, so apply the same checks here, before any route. Browsers can open
+    // WebSockets to loopback from any web page, and a rebinding host would look local.
+    const refusal =
+      !isHostAllowed(req.headers.host) || !isOriginAllowed(req.headers.origin)
+        ? "403 Forbidden"
+        : gatewayToken && gatewayToken.trim().length > 0 && !hasGatewayToken(req.headers, gatewayToken)
+          ? "401 Unauthorized"
+          : null;
+    if (refusal) {
+      clientSocket.on("error", () => {});
+      clientSocket.end(`HTTP/1.1 ${refusal}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      return;
+    }
+    if (gatewayToken) dropGatewayToken(req.headers);
     let targetPort = 39300;
     try {
       const parsedPiecesUrl = new URL(pieces.getBaseUrl());
@@ -2080,13 +2116,6 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
 
     // Local one-click summaries over /pipeline/stream (set PIECES_LOCAL_PIPELINES=false to pass through to PiecesOS)
     if (targetPath.startsWith("/pipeline/stream") && process.env.PIECES_LOCAL_PIPELINES !== "false") {
-      // Browsers can open WebSockets to loopback from any web page, and a rebinding host would look local.
-      const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
-      if (!isOriginAllowed(origin) || !isHostAllowed(req.headers.host)) {
-        clientSocket.write(["HTTP/1.1 403 Forbidden", "Connection: close", "", ""].join(CRLF));
-        clientSocket.destroy();
-        return;
-      }
       const key = req.headers["sec-websocket-key"];
       if (key && typeof key === "string") {
         const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
@@ -2321,7 +2350,6 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
     }
   });
 
-  const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : (process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN);
 
   return new Promise((resolve, reject) => {
     const onStartupError = (err: Error) => reject(err);
@@ -2357,7 +2385,7 @@ export function startGatewayServer(config: ServerConfig = {}): Promise<{ server:
       console.log(`[pieces-for-all] Ask:    POST http://${host}:${actualPort}/ask`);
 
       if (!gatewayToken) {
-        console.log("[pieces-for-all] Notice: No GATEWAY_TOKEN configured; /ask is open to loopback callers and memory.add is refused.");
+        console.log("[pieces-for-all] Explicit MEMORY_GATEWAY_INSECURE_DEV override: unauthenticated development mode.");
       }
 
       // Desktop context watcher is opt-in and Windows-only

@@ -18,7 +18,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { LocalLTM } from "./local-ltm.js";
+import { getDefaultLtmFile, LocalLTM } from "./local-ltm.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -45,7 +45,7 @@ export interface DesktopCollectorOptions {
   pollIntervalMs?: number;
   fetchFn?: typeof fetch;
   projectRoots?: string[];
-  /** Where the backfill remembers what it already sent (default: data/desktop-backfill.json). */
+  /** Where the backfill remembers what it already sent (default: desktop-backfill.json beside the memory file). */
   backfillStatePath?: string;
   /** Most events one backfill run may send, so a big history cannot flood PiecesOS (default 50). */
   backfillMaxEvents?: number;
@@ -83,7 +83,7 @@ export class DesktopCollector {
 
     this.projectRoots = options.projectRoots ?? projectRoots();
     this.backfillStatePath =
-      options.backfillStatePath ?? resolve(dirname(fileURLToPath(import.meta.url)), "../data/desktop-backfill.json");
+      options.backfillStatePath ?? join(dirname(getDefaultLtmFile()), "desktop-backfill.json");
     this.backfillMaxEvents = options.backfillMaxEvents ?? 50;
     this.backfillDelayMs = options.backfillDelayMs ?? 500;
   }

@@ -14,7 +14,7 @@ The launch table is copied from `sovereign-exocortex/apps/daemon/src/mishmash-no
 | `pieces-for-all` | `pieces-for-all` | 39400 | local memory gateway | `src/server.ts` |
 | `agent-mesh-mcp` | `agent-mesh-mcp` | 39401 | local MCP switchboard | `src/mishmash-delegate.ts` |
 | `pattern-analyzer` | `pattern-analyzer` | 39402 | pattern lifecycle ranking | `src/mishmash-delegate.ts` |
-| `registry-app` | `registry-app` | 39403 | SecondGuess staging | `mishmash/delegate.ts` |
+| `registry-app` | `sovereign-exocortex` | 39403 | Pending approvals and their one-time codes | `apps/daemon/src/approval-staging.ts` |
 | `gut-instinct` | `Gut-Instinct` | 39404 | on-device coach contract | `mishmash/delegate.mjs` |
 | `tool-registry-heartbeat` | `tool-registry-heartbeat` | 39405 | scheduled tool-inventory tasks | `mishmash/delegate.mjs` |
 

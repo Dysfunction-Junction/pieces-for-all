@@ -8,6 +8,7 @@
 process.env.EXOCORTEX_EMBEDDINGS ??= "0";
 
 async function main() {
+  await import("./isolate.js");
   await import("./openrouter.test.js");
   await import("./subscription.test.js");
   await import("./pieces.test.js");
@@ -26,6 +27,7 @@ async function main() {
   await import("./setup.test.js");
   await import("./pipelines.test.js");
   await import("./pipeline-stream.test.js");
+  await import("./gateway-token.test.js");
 }
 
 main().catch((err) => {
