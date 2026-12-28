@@ -1,5 +1,6 @@
-// The runner imports this before any test. It moves everything that the gateway reads or writes by default to a
-// throwaway folder: the memory file, the backfill state, the usage log, and the .env file in the current folder.
+// The runner imports this before any test. It gives them a throwaway home, memory file, backfill state and usage
+// log, and a current folder without a .env file. `data/identity.json` stays in this checkout: it holds only random ids,
+// and the code writes it only when it is missing.
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

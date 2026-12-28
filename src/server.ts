@@ -69,6 +69,23 @@ function safeCompareTokens(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
+/** True when the request carries the gateway token as a bearer token or in x-gateway-token. */
+function hasGatewayToken(headers: IncomingMessage["headers"], gatewayToken: string): boolean {
+  const custom = headers["x-gateway-token"];
+  const provided = headers.authorization?.startsWith("Bearer ")
+    ? headers.authorization.slice(7).trim()
+    : typeof custom === "string"
+      ? custom.trim()
+      : "";
+  return provided.length > 0 && safeCompareTokens(provided, gatewayToken.trim());
+}
+
+/** The token is for this gateway only. Call this after the check, so that proxied requests do not carry it to PiecesOS. */
+function dropGatewayToken(headers: IncomingMessage["headers"]): void {
+  delete headers.authorization;
+  delete headers["x-gateway-token"];
+}
+
 export const DEFAULT_PORT = 39400;
 export const DEFAULT_HOST = "127.0.0.1";
 export const MAX_BODY_BYTES = 64 * 1024; // 64 KB limit
@@ -154,7 +171,6 @@ export function sendJson(
   res.end(json);
 }
 
-const CRLF = String.fromCharCode(13, 10);
 
 function isOriginAllowed(origin: string | undefined): boolean {
   if (!origin) return true; // Direct CLI/curl or non-browser requests have no Origin
@@ -850,18 +866,11 @@ export function createGatewayApp(config: ServerConfig = {}) {
       req.method === "GET" &&
       (req.url === "/ui" || (req.url === "/" && (req.headers.accept ?? "").toLowerCase().includes("text/html")));
     if (!isWebPage && gatewayToken && gatewayToken.trim().length > 0) {
-      const authHeader = req.headers.authorization;
-      const customToken = req.headers["x-gateway-token"];
-      const providedToken = authHeader?.startsWith("Bearer ")
-        ? authHeader.slice(7).trim()
-        : typeof customToken === "string"
-        ? customToken.trim()
-        : null;
-
-      if (!providedToken || !safeCompareTokens(providedToken, gatewayToken.trim())) {
+      if (!hasGatewayToken(req.headers, gatewayToken)) {
         sendJson(res, 401, { error: "Unauthorized: Invalid or missing gateway authentication token" }, origin);
         return;
       }
+      dropGatewayToken(req.headers);
     }
 
     let parsedUrl: URL;
@@ -1923,6 +1932,7 @@ export async function startGatewayServer(config: ServerConfig = {}): Promise<{ s
         (renamed ? "GATEWAY_TOKEN is now MEMORY_GATEWAY_TOKEN: run `npm run setup` to move it." : "Run `npm run setup` to create one.")
     );
   }
+  const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : process.env.MEMORY_GATEWAY_TOKEN;
   const parsedPort = process.env.PORT ? parseInt(process.env.PORT, 10) : NaN;
   const port = config.port ?? (!Number.isNaN(parsedPort) ? parsedPort : DEFAULT_PORT);
   const host = config.host ?? DEFAULT_HOST;
@@ -1957,6 +1967,20 @@ export async function startGatewayServer(config: ServerConfig = {}): Promise<{ s
 
   server.on("upgrade", (req: IncomingMessage, clientSocket: Duplex, head: Buffer) => {
     console.log(`[gateway] WS UPGRADE: ${req.url}`);
+    // Upgrades do not pass through handleRequest, so apply the same checks here, before any route. Browsers can open
+    // WebSockets to loopback from any web page, and a rebinding host would look local.
+    const refusal =
+      !isHostAllowed(req.headers.host) || !isOriginAllowed(req.headers.origin)
+        ? "403 Forbidden"
+        : gatewayToken && gatewayToken.trim().length > 0 && !hasGatewayToken(req.headers, gatewayToken)
+          ? "401 Unauthorized"
+          : null;
+    if (refusal) {
+      clientSocket.on("error", () => {});
+      clientSocket.end(`HTTP/1.1 ${refusal}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      return;
+    }
+    if (gatewayToken) dropGatewayToken(req.headers);
     let targetPort = 39300;
     try {
       const parsedPiecesUrl = new URL(pieces.getBaseUrl());
@@ -2092,13 +2116,6 @@ export async function startGatewayServer(config: ServerConfig = {}): Promise<{ s
 
     // Local one-click summaries over /pipeline/stream (set PIECES_LOCAL_PIPELINES=false to pass through to PiecesOS)
     if (targetPath.startsWith("/pipeline/stream") && process.env.PIECES_LOCAL_PIPELINES !== "false") {
-      // Browsers can open WebSockets to loopback from any web page, and a rebinding host would look local.
-      const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
-      if (!isOriginAllowed(origin) || !isHostAllowed(req.headers.host)) {
-        clientSocket.write(["HTTP/1.1 403 Forbidden", "Connection: close", "", ""].join(CRLF));
-        clientSocket.destroy();
-        return;
-      }
       const key = req.headers["sec-websocket-key"];
       if (key && typeof key === "string") {
         const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
@@ -2333,7 +2350,6 @@ export async function startGatewayServer(config: ServerConfig = {}): Promise<{ s
     }
   });
 
-  const gatewayToken = config.gatewayToken !== undefined ? config.gatewayToken : process.env.MEMORY_GATEWAY_TOKEN;
 
   return new Promise((resolve, reject) => {
     const onStartupError = (err: Error) => reject(err);

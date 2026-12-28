@@ -91,3 +91,9 @@ test("runDoctor - a missing gateway token is reported, even when the old name is
   const checks = await runDoctor({ ...base, env: { OPENROUTER_API_KEY: "k", GATEWAY_TOKEN: "old" }, fetchFn: fetchOn([39300, 11434]) });
   assert.equal(find(checks, "Gateway token").ok, false);
 });
+
+test("runDoctor - the port guardian together with a token is reported", async () => {
+  const env = { OPENROUTER_API_KEY: "k", MEMORY_GATEWAY_TOKEN: "t", PIECES_PORT_GUARDIAN: "true" };
+  const checks = await runDoctor({ ...base, env, fetchFn: fetchOn([39300, 11434]) });
+  assert.match(find(checks, "Gateway token").detail, /Desktop cannot send the token/);
+});

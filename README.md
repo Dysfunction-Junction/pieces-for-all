@@ -112,7 +112,7 @@ Every setting is an environment variable, usually kept in `.env`. The full list 
 | `OPENROUTER_MODEL` | `meta-llama/llama-3.3-70b-instruct:free` | Model slug |
 | `PIECES_BASE_URL` | `http://127.0.0.1:39300` | Where PiecesOS listens |
 | `PORT` | `39400` | Gateway port |
-| `MEMORY_GATEWAY_TOKEN` | none, required | The gateway does not start without it. Every request needs `Authorization: Bearer <token>`. `npm run setup` creates one, or copies an old `GATEWAY_TOKEN` to this name |
+| `MEMORY_GATEWAY_TOKEN` | none, required | The gateway does not start without it. Every request and WebSocket needs `Authorization: Bearer <token>` or `x-gateway-token: <token>`. Only the web page at `/ui` opens without it, and the page then asks for it. `npm run setup` creates one, or copies an old `GATEWAY_TOKEN` to this name |
 | `MEMORY_GATEWAY_INSECURE_DEV` | none | `1` lets the gateway start without a token, for local development only |
 | `PIECES_USER_NAME`, `PIECES_USER_EMAIL` | `Pieces User`, empty | Shown in Pieces Desktop |
 | `LOCAL_LTM_FILE` | `data/memories.jsonl` | Local memory file |

@@ -127,7 +127,16 @@ async function ollamaCheck(env: NodeJS.ProcessEnv, fetchFn: typeof fetch): Promi
 }
 
 function tokenCheck(env: NodeJS.ProcessEnv): DoctorCheck {
-  const ok = !!env.MEMORY_GATEWAY_TOKEN?.trim() || env.MEMORY_GATEWAY_INSECURE_DEV === "1";
+  const hasToken = !!env.MEMORY_GATEWAY_TOKEN?.trim();
+  const ok = hasToken || env.MEMORY_GATEWAY_INSECURE_DEV === "1";
+  if (hasToken && env.PIECES_PORT_GUARDIAN === "true") {
+    return {
+      name: "Gateway token",
+      ok: false,
+      detail: "PIECES_PORT_GUARDIAN points Pieces Desktop at this gateway, but Desktop cannot send the token",
+      fix: "Set PIECES_PORT_GUARDIAN=false in .env.",
+    };
+  }
   return {
     name: "Gateway token",
     ok,

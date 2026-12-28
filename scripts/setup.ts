@@ -273,7 +273,7 @@ export async function runSetup(deps: SetupDeps): Promise<void> {
     }
     const guardian = await ask(
       "guardian",
-      "Let the gateway rewrite the Pieces Desktop port file so Desktop talks to it? This edits another app's config. [y/N]"
+      "Let the gateway rewrite the Pieces Desktop port file so Desktop talks to it? This edits another app's config. Desktop cannot send the gateway token, so this also needs MEMORY_GATEWAY_INSECURE_DEV=1 and no token. [y/N]"
     );
     if (yes(guardian, false)) updates.PIECES_PORT_GUARDIAN = "true";
     else if (existing("PIECES_PORT_GUARDIAN") === "true") updates.PIECES_PORT_GUARDIAN = "false";

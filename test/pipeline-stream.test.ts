@@ -73,7 +73,9 @@ function readServerFrames(buffer: Buffer): { texts: string[]; rest: Buffer } {
   return { texts, rest: buf };
 }
 
-async function wsSession(port: number, headers: Record<string, string>, send?: unknown, want = 2): Promise<{ status: string; frames: any[] }> {
+const TOKEN = { Authorization: "Bearer test-token" };
+
+async function wsSession(port: number, headers: Record<string, string>, send?: unknown, want = 2, path = "/pipeline/stream"): Promise<{ status: string; frames: any[] }> {
   return new Promise((resolve, reject) => {
     const socket = connect(port, "127.0.0.1");
     let raw = Buffer.alloc(0);
@@ -83,7 +85,7 @@ async function wsSession(port: number, headers: Record<string, string>, send?: u
     const timer = setTimeout(() => { socket.destroy(); resolve({ status, frames }); }, 4000);
     socket.on("connect", () => {
       const lines = [
-        "GET /pipeline/stream HTTP/1.1",
+        `GET ${path} HTTP/1.1`,
         `Host: ${headers.Host ?? `127.0.0.1:${port}`}`,
         "Upgrade: websocket",
         "Connection: Upgrade",
@@ -134,7 +136,7 @@ async function withGateway(chat: (u: string, s: string) => Promise<{ content: st
 
 test("/pipeline/stream - a STANDUP request is answered locally and saved to PiecesOS", async () => {
   await withGateway(async () => ({ content: "## TL;DR\nWorked on auth.\n\n## Today\n- auth" }), async ({ port, created, linked }) => {
-    const { status, frames } = await wsSession(port, {}, STANDUP, 2);
+    const { status, frames } = await wsSession(port, TOKEN, STANDUP, 2);
     assert.match(status, /101/);
     assert.equal(frames[0].status, "INITIALIZED");
     assert.equal(frames[1].status, "COMPLETED");
@@ -152,7 +154,7 @@ test("/pipeline/stream - a STANDUP request is answered locally and saved to Piec
 
 test("/pipeline/stream - a failing model yields a FAILED frame and saves nothing", async () => {
   await withGateway(async () => { throw new Error("provider down"); }, async ({ port, created }) => {
-    const { frames } = await wsSession(port, {}, STANDUP, 2);
+    const { frames } = await wsSession(port, TOKEN, STANDUP, 2);
     assert.equal(frames[0].status, "INITIALIZED");
     assert.equal(frames[1].status, "FAILED");
     assert.match(frames[1].errorMessage, /provider down/);
@@ -162,9 +164,9 @@ test("/pipeline/stream - a failing model yields a FAILED frame and saves nothing
 
 test("/pipeline/stream - browser origins and rebinding hosts are refused", async () => {
   await withGateway(async () => ({ content: "x" }), async ({ port, created }) => {
-    const web = await wsSession(port, { Origin: "https://evil.example" }, STANDUP, 1);
+    const web = await wsSession(port, { ...TOKEN, Origin: "https://evil.example" }, STANDUP, 1);
     assert.match(web.status, /403/);
-    const rebinding = await wsSession(port, { Host: "evil.example" }, STANDUP, 1);
+    const rebinding = await wsSession(port, { ...TOKEN, Host: "evil.example" }, STANDUP, 1);
     assert.doesNotMatch(rebinding.status, /101/);
     assert.equal(created.length, 0);
   });
@@ -172,8 +174,26 @@ test("/pipeline/stream - browser origins and rebinding hosts are refused", async
 
 test("/pipeline/stream - junk messages are ignored without crashing", async () => {
   await withGateway(async () => ({ content: "x" }), async ({ port }) => {
-    const { status, frames } = await wsSession(port, {}, { nothing: true }, 1);
+    const { status, frames } = await wsSession(port, TOKEN, { nothing: true }, 1);
     assert.match(status, /101/);
     assert.deepEqual(frames, []);
+  });
+});
+
+test("WebSocket routes - each one needs a local host, a trusted origin and the gateway token", async () => {
+  let modelCalls = 0;
+  await withGateway(async () => { modelCalls++; return { content: "x" }; }, async ({ port, created }) => {
+    const paths = ["/pipeline/stream", "/qgpt/stream", "/user/stream", "/workstream_pattern_engine/processors/status/stream", "/other"];
+    const status = async (path: string, headers: Record<string, string>) =>
+      (await wsSession(port, headers, { ...STANDUP, query: "hello" }, 1, path)).status;
+    await Promise.all(paths.map(async (path) => {
+      assert.match(await status(path, {}), / 401 /, path);
+      assert.match(await status(path, { Authorization: "Bearer wrong" }), / 401 /, path);
+      assert.match(await status(path, { ...TOKEN, Origin: "https://evil.example" }), / 403 /, path);
+      assert.match(await status(path, { ...TOKEN, Host: "evil.example" }), / 403 /, path);
+    }));
+    assert.equal(modelCalls, 0);
+    assert.equal(created.length, 0);
+    assert.match((await wsSession(port, { "x-gateway-token": "test-token" }, undefined, 1, "/qgpt/stream")).status, / 101 /);
   });
 });
