@@ -126,6 +126,16 @@ async function ollamaCheck(env: NodeJS.ProcessEnv, fetchFn: typeof fetch): Promi
   };
 }
 
+function tokenCheck(env: NodeJS.ProcessEnv): DoctorCheck {
+  const ok = !!env.MEMORY_GATEWAY_TOKEN?.trim() || env.MEMORY_GATEWAY_INSECURE_DEV === "1";
+  return {
+    name: "Gateway token",
+    ok,
+    detail: ok ? "set" : "MEMORY_GATEWAY_TOKEN is missing, so the gateway does not start",
+    fix: ok ? undefined : "Run `npm run setup`. It creates the token, or moves an old GATEWAY_TOKEN to the new name.",
+  };
+}
+
 export async function runDoctor(deps: DoctorDeps = {}): Promise<DoctorCheck[]> {
   const env = deps.env ?? process.env;
   const fetchFn = deps.fetchFn ?? fetch;
@@ -145,6 +155,7 @@ export async function runDoctor(deps: DoctorDeps = {}): Promise<DoctorCheck[]> {
       detail: envFileExists ? "found" : "missing",
       fix: envFileExists ? undefined : "Run `npm run setup` (or copy .env.example to .env).",
     },
+    tokenCheck(env),
     await piecesCheck(env, fetchFn),
     providerCheck(env, credentialCheck),
     await ollamaCheck(env, fetchFn),

@@ -103,15 +103,15 @@ test("runSetup - empty key answer leaves existing key unchanged", async () => {
   assert.equal(parse(s.read()).OPENROUTER_API_KEY, "keepme");
 });
 
-test("runSetup - generates GATEWAY_TOKEN when accepted and keeps an existing one", async () => {
+test("runSetup - generates MEMORY_GATEWAY_TOKEN and keeps an existing one", async () => {
   const fresh = setup({ provider: "openrouter", token: "y" });
   await runSetup(fresh.deps);
-  assert.match(parse(fresh.read()).GATEWAY_TOKEN, /^[0-9a-f]{48}$/);
+  assert.match(parse(fresh.read()).MEMORY_GATEWAY_TOKEN, /^[0-9a-f]{48}$/);
 
   const existing = setup({ provider: "openrouter", token: "y" });
-  writeFileSync(existing.envPath, "GATEWAY_TOKEN=mine\n");
+  writeFileSync(existing.envPath, "MEMORY_GATEWAY_TOKEN=mine\n");
   await runSetup(existing.deps);
-  assert.equal(parse(existing.read()).GATEWAY_TOKEN, "mine");
+  assert.equal(parse(existing.read()).MEMORY_GATEWAY_TOKEN, "mine");
 });
 
 test("runSetup - writes EXOCORTEX_EMBEDDINGS=0 when Ollama probe fails", async () => {
@@ -156,10 +156,10 @@ test("runSetup - offers :1000 when only it answers", async () => {
   assert.equal(parse(s.read()).PIECES_BASE_URL, "http://127.0.0.1:1000");
 });
 
-test("runSetup - unanswered optional questions write only the provider", async () => {
+test("runSetup - unanswered optional questions write only the provider and the token", async () => {
   const s = setup({ token: "n" });
   await runSetup(s.deps);
-  assert.deepEqual(Object.keys(parse(s.read())).filter((k) => k !== "OPENROUTER_API_KEY"), ["REASONING_PROVIDER"]);
+  assert.deepEqual(Object.keys(parse(s.read())).filter((k) => k !== "OPENROUTER_API_KEY").sort(), ["MEMORY_GATEWAY_TOKEN", "REASONING_PROVIDER"]);
 });
 
 test("runSetup - launches login for signed-out CLIs only when accepted", async () => {
@@ -195,11 +195,19 @@ test("runSetup - does not print the generated gateway token", async () => {
   assert.ok(s.logs.every((l) => !l.includes("a".repeat(48))));
 });
 
-test("runSetup - quoted empty GATEWAY_TOKEN counts as unset", async () => {
-  const s = setup({ provider: "openrouter", token: "y" });
-  writeFileSync(s.envPath, 'GATEWAY_TOKEN=""\n');
+test("runSetup - copies an old GATEWAY_TOKEN to the new name without printing it", async () => {
+  const s = setup({ provider: "openrouter" });
+  writeFileSync(s.envPath, "GATEWAY_TOKEN=old-value\n");
   await runSetup(s.deps);
-  assert.match(parse(s.read()).GATEWAY_TOKEN, /^[0-9a-f]{48}$/);
+  assert.equal(parse(s.read()).MEMORY_GATEWAY_TOKEN, "old-value");
+  assert.ok(s.logs.every((l) => !l.includes("old-value")));
+});
+
+test("runSetup - quoted empty MEMORY_GATEWAY_TOKEN counts as unset", async () => {
+  const s = setup({ provider: "openrouter", token: "y" });
+  writeFileSync(s.envPath, 'MEMORY_GATEWAY_TOKEN=""\n');
+  await runSetup(s.deps);
+  assert.match(parse(s.read()).MEMORY_GATEWAY_TOKEN, /^[0-9a-f]{48}$/);
 });
 
 test("runSetup - rerun keeps the configured provider when Enter is pressed", async () => {

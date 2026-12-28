@@ -121,7 +121,7 @@ async function withGateway(chat: (u: string, s: string) => Promise<{ content: st
   const prev = process.env.PIECES_BASE_URL;
   process.env.PIECES_BASE_URL = `http://127.0.0.1:${pieces.port}`;
   const reasoningClient = { chat, getStatus: () => ({ provider: "test", billing: "none", ready: true }) } as any;
-  const { server, port } = await startGatewayServer({ port: 0, reasoningClient, portGuardian: null, desktopCollector: { start() {}, stop() {}, getStatus: () => ({}) } as any });
+  const { server, port } = await startGatewayServer({ port: 0, gatewayToken: "test-token", reasoningClient, portGuardian: null, desktopCollector: { start() {}, stop() {}, getStatus: () => ({}) } as any });
   try {
     await fn({ port, created: pieces.created, linked: pieces.linked });
   } finally {

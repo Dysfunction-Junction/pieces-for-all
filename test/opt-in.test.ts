@@ -30,7 +30,7 @@ async function withEnv(vars: Record<string, string | undefined>, fn: () => Promi
 }
 
 async function boot(collector: any, guardian: any) {
-  const { server } = await startGatewayServer({ port: 0, desktopCollector: collector, portGuardian: guardian });
+  const { server } = await startGatewayServer({ port: 0, gatewayToken: "test-token", desktopCollector: collector, portGuardian: guardian });
   server.close();
 }
 

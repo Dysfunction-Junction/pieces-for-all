@@ -63,7 +63,7 @@ test("runDoctor - missing .env and busy port are reported", async () => {
 });
 
 test("runDoctor - happy path is all ok", async () => {
-  const checks = await runDoctor({ ...base, env: { OPENROUTER_API_KEY: "k" }, fetchFn: fetchOn([39300, 11434]) });
+  const checks = await runDoctor({ ...base, env: { MEMORY_GATEWAY_TOKEN: "t", OPENROUTER_API_KEY: "k" }, fetchFn: fetchOn([39300, 11434]) });
   assert.ok(checks.every((c) => c.ok), JSON.stringify(checks.filter((c) => !c.ok)));
 });
 
@@ -85,4 +85,9 @@ test("runDoctor - unknown provider name fails", async () => {
 test("runDoctor - invalid PORT is reported, not thrown", async () => {
   const checks = await runDoctor({ ...base, env: { OPENROUTER_API_KEY: "k", PORT: "99999" }, fetchFn: fetchOn([39300, 11434]) });
   assert.equal(find(checks, "Gateway port").ok, false);
+});
+
+test("runDoctor - a missing gateway token is reported, even when the old name is set", async () => {
+  const checks = await runDoctor({ ...base, env: { OPENROUTER_API_KEY: "k", GATEWAY_TOKEN: "old" }, fetchFn: fetchOn([39300, 11434]) });
+  assert.equal(find(checks, "Gateway token").ok, false);
 });

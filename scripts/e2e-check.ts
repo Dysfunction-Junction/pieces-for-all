@@ -9,6 +9,7 @@
  * Explicitly marks checks as PASSED, FAILED, or SKIPPED.
  */
 
+import { randomBytes } from "node:crypto";
 import { startGatewayServer } from "../src/server.js";
 import { PiecesClient } from "../src/pieces.js";
 import { OpenRouterClient } from "../src/openrouter.js";
@@ -61,7 +62,9 @@ async function runE2E() {
 
   // 3. Start ephemeral Gateway Server for real HTTP testing
   console.log(`\n[3] Starting ephemeral Gateway Server on loopback...`);
+  const gatewayToken = randomBytes(24).toString("hex");
   const { server, port, host } = await startGatewayServer({
+    gatewayToken,
     port: 0, // OS assigns random available port
     piecesClient: pieces,
     openRouterClient: openRouter,
@@ -71,10 +74,7 @@ async function runE2E() {
   console.log(`    Gateway listening at http://${host}:${port}`);
 
   try {
-    const gatewayToken = process.env.GATEWAY_TOKEN ?? process.env.PIECES_GATEWAY_TOKEN;
-    const authHeaders: Record<string, string> = gatewayToken && gatewayToken.trim().length > 0
-      ? { Authorization: `Bearer ${gatewayToken.trim()}` }
-      : {};
+    const authHeaders: Record<string, string> = { Authorization: `Bearer ${gatewayToken}` };
 
     // 4. Test GET /health over HTTP
     console.log(`\n[4] Testing GET http://${host}:${port}/health...`);

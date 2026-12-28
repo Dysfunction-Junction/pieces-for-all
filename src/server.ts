@@ -845,7 +845,11 @@ export function createGatewayApp(config: ServerConfig = {}) {
     // 4. Token Authentication Check (if configured). Loopback callers get no exemption:
     // any local process (or a hostile page via DNS rebinding) is otherwise indistinguishable
     // from the trusted daemon, so the delegate endpoint needs the same token as everything else.
-    if (gatewayToken && gatewayToken.trim().length > 0) {
+    // The web page itself is public: it holds no data, and it asks for the token before it loads any.
+    const isWebPage =
+      req.method === "GET" &&
+      (req.url === "/ui" || (req.url === "/" && (req.headers.accept ?? "").toLowerCase().includes("text/html")));
+    if (!isWebPage && gatewayToken && gatewayToken.trim().length > 0) {
       const authHeader = req.headers.authorization;
       const customToken = req.headers["x-gateway-token"];
       const providedToken = authHeader?.startsWith("Bearer ")
@@ -1913,7 +1917,11 @@ export function isTrustedDelegateRequest(headers: IncomingMessage["headers"], po
 export async function startGatewayServer(config: ServerConfig = {}): Promise<{ server: Server; port: number; host: string }> {
   const token = (config.gatewayToken ?? process.env.MEMORY_GATEWAY_TOKEN ?? "").trim();
   if (!token && process.env.MEMORY_GATEWAY_INSECURE_DEV !== "1") {
-    throw new Error("MEMORY_GATEWAY_TOKEN is required; MEMORY_GATEWAY_INSECURE_DEV=1 permits explicit insecure development only");
+    const renamed = process.env.GATEWAY_TOKEN || process.env.PIECES_GATEWAY_TOKEN;
+    throw new Error(
+      "MEMORY_GATEWAY_TOKEN is required; MEMORY_GATEWAY_INSECURE_DEV=1 permits explicit insecure development only. " +
+        (renamed ? "GATEWAY_TOKEN is now MEMORY_GATEWAY_TOKEN: run `npm run setup` to move it." : "Run `npm run setup` to create one.")
+    );
   }
   const parsedPort = process.env.PORT ? parseInt(process.env.PORT, 10) : NaN;
   const port = config.port ?? (!Number.isNaN(parsedPort) ? parsedPort : DEFAULT_PORT);
