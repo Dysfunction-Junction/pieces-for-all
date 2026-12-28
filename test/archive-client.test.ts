@@ -36,7 +36,14 @@ test("ArchiveClient returns untrusted, clipped hits and sends the bearer token",
 test("ArchiveClient never throws: locked, wrong token, server error, junk and timeouts all map to unavailable", async () => {
   const refused = (async () => { throw new TypeError("fetch failed"); }) as unknown as typeof fetch;
   const hang = ((_u: string, init?: { signal?: AbortSignal }) =>
-    new Promise((_res, rej) => init?.signal?.addEventListener("abort", () => rej(new DOMException("timeout", "TimeoutError"))))) as unknown as typeof fetch;
+    new Promise((_res, rej) => {
+      // A real request holds a socket open. AbortSignal.timeout does not keep Node running, so hold a timer here.
+      const socket = setTimeout(() => rej(new Error("the client did not time out")), 5_000);
+      init?.signal?.addEventListener("abort", () => {
+        clearTimeout(socket);
+        rej(new DOMException("timeout", "TimeoutError"));
+      });
+    })) as unknown as typeof fetch;
   const cases: Array<[typeof fetch, string]> = [
     [refused, "locked-or-unreachable"],
     [fakeFetch(401, { error: "unauthorized" }), "unauthorized"],
